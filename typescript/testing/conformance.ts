@@ -23,6 +23,8 @@ export interface ConformanceHost {
   open(): Promise<RegisteredPlayer>;
   /** A new instance, where the flavour can make one (wasm2). */
   fresh?(): Promise<RegisteredPlayer>;
+  /** Ends every player this host opened, including fresh ones. */
+  close?(): void | Promise<void>;
   /** Synchronous and flushed: the last `start:` line names a hang. */
   log(line: string): void;
 }
@@ -182,14 +184,20 @@ function collect(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
-async function withTimeout(run: () => Promise<void>, ms: number) {
+// The timer is always cleared: a live 10 s timer would keep node running past
+// the summary.
+async function race<T>(
+  run: () => T | PromiseLike<T>,
+  ms: number,
+  what: string,
+): Promise<T> {
   let timer: any;
   try {
-    await Promise.race([
-      new Promise<void>((resolve) => resolve(run())),
+    return await Promise.race([
+      new Promise<T>((resolve) => resolve(run())),
       new Promise<never>((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error(`timed out after ${ms} ms`)),
+          () => reject(new Error(`timed out after ${ms} ms${what}`)),
           ms,
         );
       }),
@@ -283,21 +291,37 @@ async function counts(
   player: RegisteredPlayer,
   profile: Profile,
   leakCounter: string,
+  ms: number,
 ): Promise<Counts> {
   await collect();
-  // The counter is an ordinary export, so it takes a RustCallStatus.
-  const status: CallStatus = { code: 0 };
-  const allocations = await invoke(player, profile, leakCounter, [], status);
-  if (status.code !== 0) {
-    throw new Error(`${leakCounter}: status ${status.code}`);
-  }
-  const tc = player.$uniffiTrampolineCount;
-  const trampolines =
-    typeof tc === "function" ? await tc.call(player) : undefined;
-  return {
-    allocations: Number(allocations),
-    trampolines: trampolines === undefined ? undefined : Number(trampolines),
-  };
+  // A counter read crosses to another thread on a channel host, and a dead
+  // one never answers.
+  return race(
+    async () => {
+      // The counter is an ordinary export, so it takes a RustCallStatus.
+      const status: CallStatus = { code: 0 };
+      const allocations = await invoke(
+        player,
+        profile,
+        leakCounter,
+        [],
+        status,
+      );
+      if (status.code !== 0) {
+        throw new Error(`${leakCounter}: status ${status.code}`);
+      }
+      const tc = player.$uniffiTrampolineCount;
+      const trampolines =
+        typeof tc === "function" ? await tc.call(player) : undefined;
+      return {
+        allocations: Number(allocations),
+        trampolines:
+          trampolines === undefined ? undefined : Number(trampolines),
+      };
+    },
+    ms,
+    ` reading ${leakCounter}`,
+  );
 }
 
 // Throws with the reason the case failed; returns if it passed.
@@ -309,14 +333,14 @@ async function runOne(
   called: Record<string, true>,
 ): Promise<void> {
   const ms = options.caseTimeoutMs ?? 10000;
-  const run = () => withTimeout(() => c.run(context(player, host, called)), ms);
+  const run = () => race(() => c.run(context(player, host, called)), ms, "");
   await run();
   if (!c.leakCheck) {
     return;
   }
-  const before = await counts(player, host.profile, options.leakCounter);
+  const before = await counts(player, host.profile, options.leakCounter, ms);
   await run();
-  const after = await counts(player, host.profile, options.leakCounter);
+  const after = await counts(player, host.profile, options.leakCounter, ms);
   const leaks: string[] = [];
   const allocations = after.allocations - before.allocations;
   if (allocations !== 0) {
@@ -403,6 +427,27 @@ function filterPrefixes(host: ConformanceHost): string[] {
     .filter((p) => p.length > 0);
 }
 
+// A close that throws, rejects or hangs is a problem rather than an error: a
+// Worker left alive fails the rung without hiding the cases' results.
+async function closeHost(
+  host: ConformanceHost,
+  ms: number,
+): Promise<string | undefined> {
+  const close = host.close;
+  if (close === undefined) {
+    return undefined;
+  }
+  try {
+    await race(() => close.call(host), ms, "");
+  } catch (e) {
+    const detail = describe(e);
+    return detail.indexOf("timed out after ") === 0
+      ? `close ${detail}`
+      : `close failed: ${detail}`;
+  }
+  return undefined;
+}
+
 export async function runCases(
   rung: number,
   host: ConformanceHost,
@@ -415,37 +460,51 @@ export async function runCases(
     (c) => prefixes.length === 0 || prefixes.some((p) => c.id.indexOf(p) === 0),
   );
   const todos = todo[host.flavour] ?? {};
-  const shared = await host.open();
+  const ms = options.caseTimeoutMs ?? 10000;
   const covered: Record<string, true> = {};
   const results: CaseResult[] = [];
   const problems: string[] = [];
   let ran = 0;
+  let shared!: RegisteredPlayer;
 
-  for (const c of selected) {
-    const na = notApplicable(c, host);
-    if (na !== undefined) {
-      results.push({
-        id: c.id,
-        rule: c.rule,
-        outcome: "not-applicable",
-        detail: na,
-      });
-      continue;
+  try {
+    shared = await race(() => host.open(), ms, " opening the player");
+    for (const c of selected) {
+      const na = notApplicable(c, host);
+      if (na !== undefined) {
+        results.push({
+          id: c.id,
+          rule: c.rule,
+          outcome: "not-applicable",
+          detail: na,
+        });
+        continue;
+      }
+      host.log(`start: ${c.id}`);
+      ran++;
+      const called: Record<string, true> = {};
+      let failure: string | undefined;
+      try {
+        const fresh = c.isolate ? host.fresh : undefined;
+        const player = fresh
+          ? await race(() => fresh.call(host), ms, " opening the player")
+          : shared;
+        await runOne(c, player, host, options, called);
+      } catch (e) {
+        failure = describe(e);
+      }
+      if (failure === undefined) {
+        Object.keys(called).forEach((n) => (covered[n] = true));
+      }
+      results.push(judge(c, failure, todos, host.flavour));
     }
-    host.log(`start: ${c.id}`);
-    ran++;
-    const called: Record<string, true> = {};
-    let failure: string | undefined;
-    try {
-      const player = c.isolate && host.fresh ? await host.fresh() : shared;
-      await runOne(c, player, host, options, called);
-    } catch (e) {
-      failure = describe(e);
+  } finally {
+    // A close problem after a failed open has no report to land in; that is
+    // fine, as the open error already fails the run.
+    const problem = await closeHost(host, ms);
+    if (problem !== undefined) {
+      problems.push(problem);
     }
-    if (failure === undefined) {
-      Object.keys(called).forEach((n) => (covered[n] = true));
-    }
-    results.push(judge(c, failure, todos, host.flavour));
   }
 
   if (prefixes.length > 0 && selected.length === 0) {

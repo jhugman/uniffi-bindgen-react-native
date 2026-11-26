@@ -501,3 +501,88 @@ asyncTest("start lines precede each case", async (t) => {
   t.assertEqual(order, ["start: a", "run a", "start: b", "run b"]);
   t.end();
 });
+
+// An async-profile player: every table function returns a Promise, while
+// rustbuffer_alloc and rustbuffer_free stay synchronous, as a sender's do.
+function asyncPlayer(
+  fake: Fake,
+  extra: Record<string, (...args: any[]) => any> = {},
+): RegisteredPlayer {
+  const player: Record<string, (...args: any[]) => any> = {
+    rustbuffer_alloc: (n: number) => new Uint8Array(n),
+    rustbuffer_free: (_view: Uint8Array) => {},
+    harness_live_allocations: (status: { code: number }) => {
+      status.code = 0;
+      return Promise.resolve(fake.allocations);
+    },
+  };
+  player[PREFIX + "r01_ok"] = (_status: { code: number }) => Promise.resolve(7);
+  Object.keys(extra).forEach((k) => (player[k] = extra[k]));
+  return player as RegisteredPlayer;
+}
+
+function asyncHost(
+  player: RegisteredPlayer,
+  more: Partial<ConformanceHost> = {},
+): ConformanceHost & { lines: string[] } {
+  return fakeHost(player, { profile: "async", ...more });
+}
+
+const okCase = () =>
+  aCase("r01.ok", async (c) => {
+    await c.call(PREFIX + "r01_ok");
+  });
+
+asyncTest(
+  "an async host's thenable results are awaited and their status checked",
+  async (t) => {
+    const player = asyncPlayer(
+      { allocations: 0, trampolines: 0 },
+      {
+        [PREFIX + "r01_bad"]: (status: { code: number }) => {
+          status.code = 1;
+          return Promise.resolve(undefined);
+        },
+      },
+    );
+    const report = await runCases(
+      1,
+      asyncHost(player),
+      [
+        aCase("r01.seven", async (c) => {
+          c.assert.assertEqual(await c.call(PREFIX + "r01_ok"), 7);
+        }),
+        aCase("r01.bad", async (c) => {
+          await c.call(PREFIX + "r01_bad");
+        }),
+      ],
+      {},
+      OPTIONS,
+    );
+    t.assertEqual(resultOf(report, "r01.seven").outcome, "pass");
+    t.assertEqual(resultOf(report, "r01.bad").outcome, "fail");
+    t.assertEqual(
+      resultOf(report, "r01.bad").detail,
+      `${PREFIX}r01_bad: status 1`,
+    );
+    t.end();
+  },
+);
+
+asyncTest("a close that throws or rejects is a problem", async (t) => {
+  const closes: Array<() => void | Promise<void>> = [
+    () => {
+      throw new Error("boom");
+    },
+    () => Promise.reject(new Error("boom")),
+  ];
+  for (const close of closes) {
+    const host = asyncHost(asyncPlayer({ allocations: 0, trampolines: 0 }), {
+      close,
+    });
+    const report = await runCases(1, host, [okCase()], {}, OPTIONS);
+    t.assertEqual(report.problems, ["close failed: boom"]);
+    t.assertTrue(report.failed);
+  }
+  t.end();
+});
