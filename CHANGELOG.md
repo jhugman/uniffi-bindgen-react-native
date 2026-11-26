@@ -9,6 +9,7 @@
 
 - `@ubjs/core` exports `RegisteredPlayer`, `Player<D>` and `AsyncPlayer<D>`; `@ubjs/node`, `@ubjs/wasm` and `@ubjs/worker` keep their names as aliases.
 - `@ubjs/node`: `unload()` now rejects an async call still in flight instead of leaving it pending. Await or abort your async calls first if you need their results ([#540](https://github.com/jhugman/uniffi-bindgen-react-native/pull/540)).
+- `jsi2`: async calls now run on the poll loop inside `@ubjs/react-native`, which needs React Native 0.75 or later. Regenerate your bindings and upgrade `@ubjs/react-native` together, or the first async call throws `IncompatiblePlayer` ([#XXX](https://github.com/jhugman/uniffi-bindgen-react-native/pull/XXX)).
 
 ### Fixes
 

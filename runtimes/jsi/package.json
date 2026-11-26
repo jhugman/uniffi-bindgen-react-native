@@ -41,7 +41,7 @@
   },
   "peerDependencies": {
     "@ubjs/core": "^0.31.0-8",
-    "react-native": "*"
+    "react-native": ">=0.75.0"
   },
   "devDependencies": {
     "@ubjs/core": "file:../../typescript",
