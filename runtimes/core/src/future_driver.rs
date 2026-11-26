@@ -25,19 +25,35 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use crate::ffi_c_types::{RustBufferC, RustCallStatusC};
 use crate::{return_size, slot, AsyncFunctionDef, Error, Module, Result};
 
-/// A task core asks the host to run: `task(task_data)`, once, on the host's thread.
+/// A task core asks the host to run: `task(task_data)`, on the host's thread.
+///
+/// The host must run each task exactly once. `task_data` carries a strong
+/// count that only the task gives back, so a task never run leaves its call
+/// unsettled for good: still in core's table, still counted by
+/// [`Module::futures_in_flight`], and never reported to `on_complete`.
 pub type FutureTaskFn = extern "C" fn(task_data: *mut c_void);
 
 /// Runs `task(task_data)` soon on the host's thread, and never before
 /// returning. Core calls it from any thread, including from inside a poll on
 /// the host's thread, so it must not block. Called on the host's thread it
 /// should run the task before anything else the host would run, such as on
-/// its microtask queue; from another thread it posts the task there.
+/// its microtask queue; from another thread it posts the task there. Each task
+/// it is given must run exactly once; see [`FutureTaskFn`].
+///
+/// It may be called after [`Module::disarm`] or [`Module::unload`] has
+/// returned: a wake from another thread that passed its checks just before
+/// either can still reach `schedule` afterwards. So this function, and
+/// whatever `host_data` points at, must stay valid for as long as any wake can
+/// arrive, which in practice is the life of the process; see [`FutureHost`].
 pub type FutureScheduleFn =
     extern "C" fn(task: FutureTaskFn, task_data: *mut c_void, host_data: *const c_void);
 
 /// Reports a finished call; see [`Module::drive_future`] for what each
 /// argument holds and who owns it afterwards.
+///
+/// A non-null `ret` is 8-byte aligned and `ret_len` bytes long, valid only
+/// until this returns. The bridge should copy the value out rather than keep
+/// the pointer.
 pub type FutureCompleteFn = extern "C" fn(
     call_data: *mut c_void,
     outcome: u8,
@@ -55,6 +71,14 @@ pub const FUTURE_ABANDONED: u8 = 1;
 
 /// How core reaches a bridge's thread. `host_data` is passed back to both
 /// functions and never read by core.
+///
+/// Both functions, and whatever `host_data` points at, must outlive every wake
+/// that can arrive for a call driven with this host, which in practice means
+/// the life of the process. A wake from a library thread can pass its checks
+/// just before `disarm` or `unload` and then call `schedule` after they have
+/// returned, and core has no way to wait for it. So a bridge leaks its host
+/// state, and reaches anything teardown frees, such as an abort flag or an
+/// engine's environment, only through data that teardown never frees.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FutureHost {
@@ -66,9 +90,15 @@ pub struct FutureHost {
 const POLL_READY: i8 = 0;
 const POLL_MAYBE_READY: i8 = 1;
 
-/// Big enough for any return `return_size` gives a `complete` export: a
-/// `RustBuffer` is the widest, at least 16 bytes against a scalar's 8.
+/// Big enough for any return `return_size` gives a `complete` export: the
+/// largest is a `RustBufferC`, wider than any scalar.
 const MAX_RETURN: usize = size_of::<RustBufferC>();
+
+/// Where `finish` keeps the `complete` export's return. Aligned so a bridge
+/// that reads `ret` as a `RustBuffer` or a `u64` in place reads an aligned
+/// value, which some 32-bit ARM targets require.
+#[repr(C, align(8))]
+struct ReturnBytes([u8; MAX_RETURN]);
 
 /// Ids are process-wide and never reused, so a late continuation or cancel for
 /// a finished call finds nothing rather than someone else's call.
@@ -125,7 +155,7 @@ impl CallState {
 enum Settlement {
     Completed {
         status: RustCallStatusC,
-        ret: [u8; MAX_RETURN],
+        ret: ReturnBytes,
         ret_len: usize,
     },
     Abandoned,
@@ -158,7 +188,7 @@ fn settle(state: &CallState, settlement: Settlement) {
             state.call_data,
             FUTURE_COMPLETED,
             &status,
-            ret.as_ptr(),
+            ret.0.as_ptr(),
             ret_len,
             host.host_data,
         ),
@@ -275,8 +305,9 @@ fn finish(state: &CallState) -> Result<Settlement> {
     let module = &state.module;
     let def = state.def()?;
     let ret_len = return_size(&def.ret)?;
-    let mut ret = [0u8; MAX_RETURN];
+    let mut ret = ReturnBytes([0u8; MAX_RETURN]);
     let out = ret
+        .0
         .get_mut(..ret_len)
         .ok_or_else(|| Error::UnsupportedType(format!("{:?} as a future's return", def.ret)))?;
     let mut status = RustCallStatusC::default();
@@ -305,7 +336,10 @@ impl Module {
     /// Polls once before returning, and never calls `on_complete` before
     /// returning: a future that is ready at once still completes in a task
     /// `host.schedule` runs. Returns `Err(Error::UnknownFunction)`, having
-    /// scheduled nothing, if `start_fn` has no async definition.
+    /// scheduled nothing, if `start_fn` has no async definition. That leaves
+    /// the future the bridge already started with nothing to poll or free it,
+    /// so a bridge checks [`Module::async_function_def`] before it calls the
+    /// start export.
     ///
     /// Call ids start at 1 and are never reused within the process.
     ///
@@ -397,6 +431,8 @@ mod tests {
         code: i8,
         error_buf: RustBufferC,
         ret: Vec<u8>,
+        /// Whether a non-null `ret` was 8-byte aligned, as promised.
+        ret_aligned: bool,
     }
 
     /// Stands in for a bridge: `schedule` queues, and the test thread plays
@@ -454,6 +490,7 @@ mod tests {
                 },
             )
         };
+        let ret_aligned = (ret as usize).is_multiple_of(8);
         let ret = if ret.is_null() {
             vec![]
         } else {
@@ -466,6 +503,7 @@ mod tests {
             code,
             error_buf,
             ret,
+            ret_aligned,
         });
     }
 
@@ -593,6 +631,7 @@ mod tests {
         assert_eq!(c.outcome, FUTURE_COMPLETED);
         assert_eq!(c.code, 0);
         assert_eq!(ret_u32(&c), 7);
+        assert!(c.ret_aligned);
         assert_eq!(m.futures_in_flight(), 0);
         assert!(!is_live(&m, handle), "the future is freed");
     }
@@ -640,6 +679,7 @@ mod tests {
         let bytes =
             unsafe { std::slice::from_raw_parts(c.error_buf.data, c.error_buf.len as usize) };
         assert_eq!(bytes, [1, 2, 3]);
+        assert!(c.ret_aligned, "a RustBuffer return is readable in place");
         // The bridge owns both buffers once `on_complete` has them.
         m.rustbuffer_free(c.error_buf).unwrap();
         m.rustbuffer_free(slot::read_rust_buffer(&c.ret)).unwrap();
@@ -667,6 +707,42 @@ mod tests {
         m.cancel_future(id);
         assert_eq!(host.queued(), 0);
         assert_eq!(host.completed(), 1);
+        assert_eq!(m.futures_in_flight(), 0);
+    }
+
+    #[test]
+    fn a_completed_call_leaves_nothing_for_unload() {
+        let (m, host, _, _) = drive("uniffi_test_fn_future_u32", &[1]);
+        host.run_all();
+        assert_eq!(host.completed(), 1);
+        // A call still in the table after settling would get an abandon task.
+        m.unload().unwrap();
+        assert_eq!(host.queued(), 0);
+        assert_eq!(host.completed(), 1);
+    }
+
+    #[test]
+    fn drive_on_an_unloading_module_abandons_the_call_in_a_task() {
+        let m = test_lib_module();
+        let host = FakeHost::new();
+        // The unloaded module would refuse the start export, so start the
+        // future through another module on the same library.
+        let other = test_lib_module();
+        let handle = start(&other, "uniffi_test_fn_future_parked", &[]);
+        m.unload().unwrap();
+
+        m.drive_future(
+            "uniffi_test_fn_future_parked",
+            handle,
+            host.host(),
+            CALL_DATA as *mut c_void,
+        )
+        .expect("drive");
+        assert_eq!(host.completed(), 0, "drive_future must not report");
+        assert_eq!(host.queued(), 1, "the refused poll schedules a task");
+
+        host.run_all();
+        assert_all_abandoned(host, 1);
         assert_eq!(m.futures_in_flight(), 0);
     }
 
