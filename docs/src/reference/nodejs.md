@@ -88,9 +88,11 @@ The generated bindings import from `@ubjs/core` and use `@ubjs/node` to open and
 
 ### Async functions
 
-`@ubjs/node` runs UniFFI's poll loop for each `async fn` itself, as `@ubjs/wasm` does. Each async function becomes one entry that returns a Promise of the completed value, so the generated code awaits a single call however many times Rust polls the future. Each wake from a Rust thread costs one hop to the JS thread.
+`@ubjs/node` runs UniFFI's poll loop for each `async fn` itself, in Rust. Each async function becomes one entry that returns a Promise of the completed value, so the generated code awaits a single call however many times Rust polls the future. Each wake from a Rust thread costs one hop to the JS thread.
 
-`@ubjs/node` builds those entries with `@ubjs/core`, which it lists as a peer dependency; the install line above already adds it.
+`unload()` rejects an async call still in flight. Await or abort your async calls before you unload a library.
+
+`@ubjs/core` stays a peer dependency because the generated bindings import it; the install line above already adds it.
 
 Bindings need `@ubjs/node` from the same release of `uniffi-bindgen-react-native` that generated them. An older `@ubjs/node` does not run the poll loop, so the first async call fails with an `IncompatiblePlayer` error. Upgrade `@ubjs/node` and `@ubjs/core` together when you regenerate.
 

@@ -22,7 +22,7 @@ Keep all four `@ubjs` packages at the same version.
 
 List `@ubjs/node` yourself, even though `@ubjs/electron` depends on it. You bundle the utility entry and keep `@ubjs/node` external, so `require("@ubjs/node")` must resolve from your app. An installer that does not hoist, such as pnpm, does not make a transitive dependency resolvable there.
 
-Keep `@ubjs/node` and `@ubjs/core` in `dependencies`, not `devDependencies`. Both load at runtime outside your bundles: `@ubjs/node` from the utility entry, and `@ubjs/core` from `@ubjs/node` when the library has async functions. electron-builder packages only `dependencies`. Without them a packaged utility fails at `register`, and the page falls back to wasm.
+Keep `@ubjs/node` in `dependencies`, not `devDependencies`. It loads at runtime outside your bundles, from the utility entry, and electron-builder packages only `dependencies`. Without it a packaged utility fails to start, and the page falls back to wasm. `@ubjs/core` is different: your bundler compiles it into the utility entry and the page with the generated bindings, so a missing one fails your build, not the packaged app.
 
 ## Build the library
 
