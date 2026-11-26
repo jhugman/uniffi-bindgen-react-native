@@ -36,7 +36,7 @@ use crate::core_err;
 use crate::napi_utils;
 use uniffi_runtime_core::ffi_c_types::{RustBufferC, RustCallStatusC};
 use uniffi_runtime_core::slot;
-use uniffi_runtime_core::{FfiTypeDesc, Module};
+use uniffi_runtime_core::{FfiTypeDesc, Module, PreparedCall};
 
 /// Execute a single FFI call for `fn_name` registered in `module`.
 ///
@@ -72,6 +72,56 @@ pub(crate) fn call_ffi_function(
     // without invoking the callee, so any already-adopted buffer in this call is orphaned. This
     // only happens on a misuse/error path — e.g. passing the same alloc'd view twice, which trips
     // the "already consumed" guard — never on the happy path, which always reaches the call.
+    lower_args(env, ctx, module, arg_types, registration, &mut call)?;
+
+    let mut rust_call_status = RustCallStatusC::default();
+    let mut status_js_obj: Option<JsObject> = None;
+
+    if has_rust_call_status {
+        let status_idx = declared_arg_count;
+        let js_status: JsObject = ctx.get(status_idx)?;
+        let code_val: i32 = js_status.get_named_property("code")?;
+        rust_call_status.code = code_val as i8;
+        status_js_obj = Some(js_status);
+
+        let status_ptr = &mut rust_call_status as *mut RustCallStatusC;
+        if let Some(rcs_slot) = call.rust_call_status_slot() {
+            slot::write_pointer(rcs_slot, status_ptr as *const c_void);
+        }
+    }
+
+    // A return is never wider than a RustBuffer, so it fits a stack buffer. This
+    // runs on every call, so it must not allocate.
+    let mut ret_buf = [0u8; std::mem::size_of::<RustBufferC>()];
+    debug_assert!(ret_size <= ret_buf.len(), "return wider than RustBufferC");
+    let ret_bytes = &mut ret_buf[..ret_size];
+    let n = module.call(call, ret_bytes).map_err(core_err)?;
+
+    if has_rust_call_status {
+        if let Some(mut js_status) = status_js_obj {
+            write_status(env, &mut js_status, &rust_call_status, module)?;
+        }
+    }
+
+    return_to_js(
+        env,
+        ret_desc,
+        &ret_bytes[..n],
+        ret_views,
+        module,
+        registration,
+    )
+}
+
+/// Lower each JS argument from `ctx` into `call`'s slots, in order.
+pub(crate) fn lower_args(
+    env: &napi::Env,
+    ctx: &napi::CallContext<'_>,
+    module: &Arc<Module>,
+    arg_types: &[FfiTypeDesc],
+    registration: &Arc<crate::register::Registration>,
+    call: &mut PreparedCall<'_>,
+) -> Result<()> {
     for (i, desc) in arg_types.iter().enumerate() {
         let js_val: JsUnknown = ctx.get(i)?;
         let slot = call.arg_slot(i).map_err(core_err)?;
@@ -121,112 +171,98 @@ pub(crate) fn call_ffi_function(
             }
         }
     }
+    Ok(())
+}
 
-    let mut rust_call_status = RustCallStatusC::default();
-    let mut status_js_obj: Option<JsObject> = None;
+/// Write the call's status code back to `js_status`. On an error, copy the error buffer to
+/// `errorBuf` and free the Rust-side buffer.
+pub(crate) fn write_status(
+    env: &napi::Env,
+    js_status: &mut JsObject,
+    status: &RustCallStatusC,
+    module: &Module,
+) -> Result<()> {
+    js_status.set_named_property("code", env.create_int32(status.code as i32)?)?;
 
-    if has_rust_call_status {
-        let status_idx = declared_arg_count;
-        let js_status: JsObject = ctx.get(status_idx)?;
-        let code_val: i32 = js_status.get_named_property("code")?;
-        rust_call_status.code = code_val as i8;
-        status_js_obj = Some(js_status);
+    if status.code != 0 && !status.error_buf_data.is_null() {
+        let raw_env = env.raw();
 
-        let status_ptr = &mut rust_call_status as *mut RustCallStatusC;
-        if let Some(rcs_slot) = call.rust_call_status_slot() {
-            slot::write_pointer(rcs_slot, status_ptr as *const c_void);
-        }
-    }
+        let error_rb = RustBufferC {
+            capacity: status.error_buf_capacity,
+            len: status.error_buf_len,
+            data: status.error_buf_data,
+        };
 
-    // A return is never wider than a RustBuffer, so it fits a stack buffer. This
-    // runs on every call, so it must not allocate.
-    let mut ret_buf = [0u8; std::mem::size_of::<RustBufferC>()];
-    debug_assert!(ret_size <= ret_buf.len(), "return wider than RustBufferC");
-    let ret_bytes = &mut ret_buf[..ret_size];
-    let n = module.call(call, ret_bytes).map_err(core_err)?;
-
-    if has_rust_call_status {
-        if let Some(mut js_status) = status_js_obj {
-            js_status
-                .set_named_property("code", env.create_int32(rust_call_status.code as i32)?)?;
-
-            if rust_call_status.code != 0 && !rust_call_status.error_buf_data.is_null() {
-                let raw_env = env.raw();
-
-                let error_rb = RustBufferC {
-                    capacity: rust_call_status.error_buf_capacity,
-                    len: rust_call_status.error_buf_len,
-                    data: rust_call_status.error_buf_data,
-                };
-
-                match usize::try_from(rust_call_status.error_buf_len) {
-                    Ok(len) => {
+        match usize::try_from(status.error_buf_len) {
+            Ok(len) => {
+                // SAFETY: `raw_env` is valid for this call scope, and
+                // `error_buf_data` points to at least `len` bytes owned by the
+                // callee's error RustBuffer.
+                let created =
+                    unsafe { napi_utils::create_uint8array(raw_env, status.error_buf_data, len) };
+                if let Ok(typedarray) = created {
+                    if let Ok(js_uint8array) =
                         // SAFETY: `raw_env` is valid for this call scope, and
-                        // `error_buf_data` points to at least `len` bytes owned by the
-                        // callee's error RustBuffer.
-                        if let Ok(typedarray) = unsafe {
-                            napi_utils::create_uint8array(
-                                raw_env,
-                                rust_call_status.error_buf_data,
-                                len,
-                            )
-                        } {
-                            if let Ok(js_uint8array) =
-                                // SAFETY: `raw_env` is valid for this call scope, and
-                                // `typedarray` is the value just created above.
-                                unsafe { JsUnknown::from_raw(raw_env, typedarray) }
-                            {
-                                js_status.set_named_property("errorBuf", js_uint8array)?;
-                            } else {
-                                #[cfg(debug_assertions)]
-                                eprintln!(
-                                    "uniffi-runtime-napi: failed to wrap error buffer as JsUnknown"
-                                );
-                            }
-                        } else {
-                            #[cfg(debug_assertions)]
-                            eprintln!(
-                                "uniffi-runtime-napi: failed to create Uint8Array for error buffer ({len} bytes)"
-                            );
-                        }
-                    }
-                    Err(_) => {
+                        // `typedarray` is the value just created above.
+                        unsafe { JsUnknown::from_raw(raw_env, typedarray) }
+                    {
+                        js_status.set_named_property("errorBuf", js_uint8array)?;
+                    } else {
                         #[cfg(debug_assertions)]
-                        eprintln!(
-                            "uniffi-runtime-napi: error buffer len {} exceeds addressable memory",
-                            rust_call_status.error_buf_len
-                        );
+                        eprintln!("uniffi-runtime-napi: failed to wrap error buffer as JsUnknown");
                     }
+                } else {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                            "uniffi-runtime-napi: failed to create Uint8Array for error buffer ({len} bytes)"
+                        );
                 }
-
-                // SAFETY: `free_ptr` was resolved at registration time; `error_rb`
-                // mirrors the callee's error RustBuffer fields, which nothing else
-                // has taken ownership of.
-                unsafe { napi_utils::free_rustbuffer(error_rb, module.rb_ops().free_ptr) };
+            }
+            Err(_) => {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "uniffi-runtime-napi: error buffer len {} exceeds addressable memory",
+                    status.error_buf_len
+                );
             }
         }
-    }
 
+        // SAFETY: `free_ptr` was resolved at registration time; `error_rb`
+        // mirrors the callee's error RustBuffer fields, which nothing else
+        // has taken ownership of.
+        unsafe { napi_utils::free_rustbuffer(error_rb, module.rb_ops().free_ptr) };
+    }
+    Ok(())
+}
+
+/// Convert the `ret_bytes` the call wrote into a JS value; a `RustBuffer` is handed off by `views`.
+pub(crate) fn return_to_js(
+    env: &napi::Env,
+    ret_desc: &FfiTypeDesc,
+    ret_bytes: &[u8],
+    views: &BufferViews,
+    module: &Module,
+    registration: &crate::register::Registration,
+) -> Result<JsUnknown> {
     match ret_desc {
         FfiTypeDesc::RustBuffer => {
             let rb_size = std::mem::size_of::<RustBufferC>();
-            // `n` bytes are what `call` actually wrote; requiring both it and the
-            // backing allocation to cover `rb_size` is what lets the SAFETY note below
-            // hold even if either one comes back short.
-            if n < rb_size || ret_bytes.len() < rb_size {
-                return Err(marshal::short_return(rb_size, n.min(ret_bytes.len())));
+            // `ret_bytes` is what `call` actually wrote; requiring it to cover `rb_size` is
+            // what lets the SAFETY note below hold even if the callee wrote less.
+            if ret_bytes.len() < rb_size {
+                return Err(marshal::short_return(rb_size, ret_bytes.len()));
             }
             // SAFETY: `ret_desc` is `RustBuffer`, so `call` wrote exactly
             // `size_of::<RustBufferC>()` bytes at the front of `ret_bytes`, and the
-            // check above confirms both `n` and the allocation cover that range.
+            // check above confirms the slice covers that range.
             let rb: RustBufferC = unsafe { std::ptr::read_unaligned(ret_bytes.as_ptr().cast()) };
-            ret_views.hand_off(
+            views.hand_off(
                 env,
                 rb,
                 module.rb_ops().free_ptr,
                 &registration.capacity_symbol,
             )
         }
-        _ => marshal::read_return_to_js(env, ret_desc, &ret_bytes[..n]),
+        _ => marshal::read_return_to_js(env, ret_desc, ret_bytes),
     }
 }
