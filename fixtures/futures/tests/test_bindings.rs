@@ -13,4 +13,7 @@ ubrn_macros::build_foreign_language_testcases! {
     // `$uniffiTrampolineCount` and both count builds at core's single build
     // point, so the same assertion holds for each.
     "tests/bindings/test_trampoline_cache.ts" => [Jsi2, Napi],
+    // Jsi2 only: only its test-runner destroys a runtime, with a call in
+    // flight, while the library stays loaded and the process runs on.
+    "tests/bindings/test_reload_in_flight.ts" => [Jsi2],
 }
