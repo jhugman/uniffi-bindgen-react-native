@@ -129,6 +129,8 @@ enum Settlement {
         ret_len: usize,
     },
     Abandoned,
+    /// Disarm's: the host has no runtime left to report to.
+    Unreported,
 }
 
 /// The only way a call ends. The first path here wins `settled`; any other
@@ -168,6 +170,36 @@ fn settle(state: &CallState, settlement: Settlement) {
             0,
             host.host_data,
         ),
+        Settlement::Unreported => {}
+    }
+}
+
+/// Settles every call `module` has in flight, for `unload` (`report`) and
+/// `disarm` (not). Runs after the module's unloading flag is set, so nothing
+/// it starts calls into the library.
+///
+/// Unload schedules a task per call rather than settling here, because
+/// `on_complete` must run on the host's thread and this may not be it. The
+/// first task to run for a call, this one or any already queued, finds the
+/// module unloading and abandons it; the rest find it settled. A call that
+/// `drive_future` adds after this has looked fails its first poll and
+/// schedules its own task, so every call ends up with one.
+///
+/// Disarm settles each call where it stands, without a report, so a task
+/// still queued for it finds it settled and does nothing.
+pub(crate) fn abandon_calls(module: &Module, report: bool) {
+    // Collected under the lock, settled or scheduled outside it.
+    let mine: Vec<Arc<CallState>> = calls()
+        .values()
+        .filter(|state| std::ptr::eq(Arc::as_ptr(&state.module), module))
+        .cloned()
+        .collect();
+    for state in mine {
+        if report {
+            schedule(state);
+        } else {
+            settle(&state, Settlement::Unreported);
+        }
     }
 }
 
@@ -190,7 +222,10 @@ extern "C" fn future_continuation(data: u64, poll_result: i8) {
     let Some(state) = lookup(data) else {
         return;
     };
-    if state.settled.load(Ordering::Acquire) {
+    // An unloading module's calls end without this wake: once the flag is set,
+    // unload gives each a task that abandons it and disarm settles each. So
+    // the wake schedules nothing on a host that may be shutting down.
+    if state.settled.load(Ordering::Acquire) || state.module.is_unloading() {
         return;
     }
     state.poll_result.store(poll_result, Ordering::Release);
@@ -275,7 +310,8 @@ impl Module {
     /// Call ids start at 1 and are never reused within the process.
     ///
     /// `on_complete` is called exactly once per call, on the host's thread,
-    /// from inside a task, with `call_data`. On [`FUTURE_COMPLETED`], `status`
+    /// from inside a task, with `call_data`, unless [`Module::disarm`] settles
+    /// the call first, after which it is never called. On [`FUTURE_COMPLETED`], `status`
     /// points at the `complete` export's status, and `ret`/`ret_len` are its
     /// return bytes, [`return_size`] of the definition's `ret`. From then on
     /// the bridge owns any `RustBuffer` in `ret` and the status's error
@@ -325,7 +361,7 @@ impl Module {
         {
             return;
         }
-        // An unloading module refuses the call; its pending task abandons it.
+        // An unloading module refuses the call; unload or disarm settles it.
         let _ = cancel(&state);
     }
 
@@ -563,7 +599,9 @@ mod tests {
 
     #[test]
     fn a_future_woken_from_another_thread_completes() {
-        let (m, host, _, _) = drive("uniffi_test_fn_future_from_thread", &[9, 20]);
+        // Long enough that the waker does not fire before the check below,
+        // even with every other test competing for the CPU.
+        let (m, host, _, _) = drive("uniffi_test_fn_future_from_thread", &[9, 200]);
         assert_eq!(host.queued(), 0, "pending until the waker thread wakes it");
         assert!(host.wait_for_task(Duration::from_secs(5)), "no wake");
         host.run_all();
@@ -640,5 +678,92 @@ mod tests {
         assert!(matches!(result, Err(Error::UnknownFunction(name)) if name == "nope"));
         assert_eq!(host.queued(), 0);
         assert_eq!(m.futures_in_flight(), 0);
+    }
+
+    fn assert_all_abandoned(host: &FakeHost, expected: usize) {
+        let completions = host.completions.lock().unwrap();
+        assert_eq!(completions.len(), expected, "completions");
+        for c in completions.iter() {
+            assert_eq!(c.call_data, CALL_DATA);
+            assert_eq!(c.outcome, FUTURE_ABANDONED);
+            assert_eq!(c.code, -1, "an abandoned call has no status");
+            assert!(c.ret.is_empty(), "an abandoned call has no return");
+        }
+    }
+
+    #[test]
+    fn unload_reports_each_call_in_flight_as_abandoned() {
+        let m = test_lib_module();
+        let host = FakeHost::new();
+        for _ in 0..2 {
+            let handle = start(&m, "uniffi_test_fn_future_parked", &[]);
+            m.drive_future(
+                "uniffi_test_fn_future_parked",
+                handle,
+                host.host(),
+                CALL_DATA as *mut c_void,
+            )
+            .expect("drive");
+        }
+        assert_eq!(m.futures_in_flight(), 2);
+
+        m.unload().unwrap();
+        host.run_all();
+        assert_all_abandoned(host, 2);
+        assert_eq!(m.futures_in_flight(), 0);
+    }
+
+    #[test]
+    fn a_wake_after_unload_is_dropped() {
+        let (m, host, _, _) = drive("uniffi_test_fn_future_from_thread", &[1, 50]);
+        m.unload().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        host.run_all();
+        assert_all_abandoned(host, 1);
+        assert_eq!(m.futures_in_flight(), 0);
+    }
+
+    #[test]
+    fn unload_with_a_task_already_queued_reports_once() {
+        let (m, host, _, _) = drive("uniffi_test_fn_future_u32", &[7]);
+        assert_eq!(host.queued(), 1, "the ready poll's task is queued");
+        m.unload().unwrap();
+        host.run_all();
+        assert_all_abandoned(host, 1);
+        assert_eq!(m.futures_in_flight(), 0);
+    }
+
+    #[test]
+    fn disarm_reports_nothing() {
+        let (m, host, _, _) = drive("uniffi_test_fn_future_parked", &[]);
+        m.disarm().unwrap();
+        host.run_all();
+        assert_eq!(host.completed(), 0);
+        assert_eq!(m.futures_in_flight(), 0);
+    }
+
+    #[test]
+    fn disarm_with_a_task_already_queued_reports_nothing() {
+        let (m, host, _, _) = drive("uniffi_test_fn_future_u32", &[7]);
+        assert_eq!(host.queued(), 1, "the ready poll's task is queued");
+        m.disarm().unwrap();
+        host.run_all();
+        assert_eq!(host.completed(), 0);
+        assert_eq!(m.futures_in_flight(), 0);
+    }
+
+    #[test]
+    fn nothing_is_called_in_the_library_after_unload() {
+        let (m, host, handle, _) = drive("uniffi_test_fn_future_parked", &[]);
+        m.unload().unwrap();
+        host.run_all();
+        assert_all_abandoned(host, 1);
+        // The unloaded module refuses every call, so ask through another
+        // module on the same library, whose futures are shared.
+        let probe = test_lib_module();
+        assert!(
+            is_live(&probe, handle),
+            "free must not be called after unload; the future leaks by design"
+        );
     }
 }

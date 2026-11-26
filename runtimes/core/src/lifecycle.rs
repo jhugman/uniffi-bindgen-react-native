@@ -61,6 +61,7 @@ impl UnloadState {
     }
 }
 
+use crate::future_driver::abandon_calls;
 use crate::module::Module;
 use crate::Result;
 
@@ -77,6 +78,10 @@ impl Module {
     /// Releasing parked callbacks is the abort hook's job, and the hook is the
     /// frontend's to supply.
     ///
+    /// Futures it is driving are settled without a report: whoever disarms has
+    /// no runtime left to report to. Each future leaks, since freeing it would
+    /// call into the library.
+    ///
     /// The trampoline map is left intact on purpose: the flag alone makes every
     /// entry inert, and clearing it would only let a later marshal build a
     /// replacement nothing can ever call.
@@ -91,11 +96,16 @@ impl Module {
             return Ok(());
         }
         (self.abort_callbacks)(self.abort_user_data);
+        abandon_calls(self, false);
         Ok(())
     }
 
     /// Initiate orderly shutdown: set the unloading flag, abort frontend callbacks,
     /// then wait for in-flight calls to drain.
+    ///
+    /// Each future it is driving is reported to its host as abandoned, once
+    /// however many unloads see it, from a task on the host's thread. The
+    /// future leaks, since freeing it would call into the library.
     ///
     /// The abort hook runs only for the call that sets the flag. The drain and
     /// the map clear run every time, so a second `unload`, or one behind a
@@ -106,6 +116,7 @@ impl Module {
         if self.lifecycle.begin_unload() {
             (self.abort_callbacks)(self.abort_user_data);
         }
+        abandon_calls(self, true);
         self.lifecycle.wait_for_drain();
         self.trampolines
             .lock()
