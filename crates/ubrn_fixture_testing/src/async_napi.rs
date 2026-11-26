@@ -9,13 +9,53 @@
 //! library behind the receiver. The bindings are `wasm2 --async`, generated
 //! from the native cdylib, so no wasm32 build is needed.
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::{metadata, paths, Flavor, ForwardSlashPath};
+use crate::{conformance, metadata, paths, Flavor, ForwardSlashPath};
 
 pub fn run_test(crate_name: &str, test_script: &str, _target_tmpdir: &str) {
     // Serialize with other flavors for this fixture (they share generated/).
     let _lock = crate::lock_fixture();
+    let (fixture_dir, ts_dir, cdylib) = build_and_generate(crate_name);
+
+    let bootstrap = crate::async_wasm::write_node_bootstrap(&ts_dir, worker_source(&cdylib));
+    let _tsconfig_guard = crate::CleanupFile::new(crate::write_fixture_tsconfig(
+        &fixture_dir,
+        Flavor::AsyncNapi,
+    ));
+    crate::run_tsx_with_preload(Utf8Path::new(test_script), &bootstrap);
+}
+
+crate::conformance::conformance_entry_points!();
+
+// No preload: the host spawns its own Workers, so the generated
+// `uniffiInitAsync` never runs. No `fresh` Worker either: a panic unwinds, so
+// no case needs a new instance, and a second Worker would register the table
+// again on the same process-wide native library.
+fn run_rung(
+    crate_name: &str,
+    test_script: &str,
+    _target_tmpdir: &str,
+    filter: Option<&str>,
+) -> Result<(), String> {
+    let _lock = crate::lock_fixture();
+    let (fixture_dir, ts_dir, cdylib) = build_and_generate(crate_name);
+    crate::async_wasm::write_worker_files(&ts_dir, worker_source(&cdylib));
+    conformance::write_host_module(
+        &ts_dir,
+        &crate::async_wasm::channel_host("async-napi", "[\"threads\", \"unwind\"]", false, filter),
+    );
+    let _tsconfig_guard = crate::CleanupFile::new(crate::write_fixture_tsconfig(
+        &fixture_dir,
+        Flavor::AsyncNapi,
+    ));
+    conformance::run_rung_script(&["--expose-gc"], test_script)
+}
+
+/// Build the fixture and generate its `wasm2 --async` bindings afresh.
+/// Returns the fixture's directory, the bindings' `ts` directory and the
+/// cdylib. The caller holds the fixture lock.
+fn build_and_generate(crate_name: &str) -> (Utf8PathBuf, Utf8PathBuf, Utf8PathBuf) {
     crate::napi::ensure_napi_runtime_built();
     paths::assert_napi_bootstrap();
 
@@ -30,13 +70,7 @@ pub fn run_test(crate_name: &str, test_script: &str, _target_tmpdir: &str) {
     let ts_dir = generated.join("ts");
     std::fs::create_dir_all(&ts_dir).expect("failed to create ts dir");
     crate::wasm2::generate_bindings(&cdylib, &ts_dir, Flavor::AsyncNapi.bindgen_args());
-
-    let bootstrap = crate::async_wasm::write_node_bootstrap(&ts_dir, worker_source(&cdylib));
-    let _tsconfig_guard = crate::CleanupFile::new(crate::write_fixture_tsconfig(
-        &fixture_dir,
-        Flavor::AsyncNapi,
-    ));
-    crate::run_tsx_with_preload(Utf8Path::new(test_script), &bootstrap);
+    (fixture_dir, ts_dir, cdylib)
 }
 
 /// The Worker entry: open the native library through `@ubjs/node` and put the
