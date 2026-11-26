@@ -324,9 +324,8 @@ function invokeSync(
   return result;
 }
 
-// An async entry is a thenable on both profiles. On jsi2 today this is where
-// an async case fails, because its table lists the start export as a plain
-// function.
+// An async entry is a thenable on both profiles. A player that lists the
+// start export as a plain function fails its async cases here.
 function startAsync(
   player: RegisteredPlayer,
   name: string,

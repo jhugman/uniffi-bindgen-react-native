@@ -9,6 +9,7 @@
 //   cargo test -p uniffi-fixture-async-calls -- wasm2::test_async_timing
 
 import myModule, { alwaysReady } from "@/generated/futures";
+import nativeModule from "@/generated/futures-ffi";
 import { asyncTest } from "@/asserts";
 import "@/polyfills";
 
@@ -26,6 +27,12 @@ myModule.initialize();
       order.push("future");
       await new Promise((r) => setTimeout(r, 10));
       t.assertEqual(order.join(","), "future,timer");
+      // The player runs the poll loop, so this module, which registers no
+      // vtable, builds no trampoline. Wasm2 has no such diagnostic.
+      const native = nativeModule() as any;
+      if (typeof native.$uniffiTrampolineCount === "function") {
+        t.assertEqual(native.$uniffiTrampolineCount(), 0);
+      }
       t.end();
     },
   );

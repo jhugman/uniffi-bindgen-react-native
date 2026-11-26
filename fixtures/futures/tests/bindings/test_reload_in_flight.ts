@@ -9,9 +9,10 @@
 // The test-runner evaluates every script against two runtimes in one process.
 // Each run ends by starting a call that a Rust thread wakes 300 ms later, and
 // does not await it, so iteration 1's runtime is destroyed with that call in
-// flight. Its wake lands while iteration 2 waits at its start. Only the
-// player's abort checks keep that wake from reaching the runtime that has
-// gone.
+// flight. Its wake lands while iteration 2 waits at its start. Core's `disarm`
+// drops that late wake before the shim's `schedule` is reached, so this pins
+// that nothing crashes and the next runtime's loop works; it does not exercise
+// the shim's own abort checks.
 //
 // To run:
 //   cargo test -p uniffi-fixture-futures -- jsi2::test_reload_in_flight
@@ -50,6 +51,17 @@ const inFlight = (): number =>
     },
   );
 
-  // Never awaited, so this runtime is destroyed with the call in flight.
-  void sleep(300);
+  await asyncTest(
+    "a call started and not awaited is in flight when the runtime goes",
+    async (t) => {
+      // Never awaited, so this runtime is destroyed with the call in flight.
+      void sleep(300);
+      t.assertEqual(
+        inFlight(),
+        1,
+        `iteration ${iteration()}: the un-awaited call is in flight`,
+      );
+      t.end();
+    },
+  );
 })();

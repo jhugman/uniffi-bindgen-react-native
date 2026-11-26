@@ -4,7 +4,12 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
 // Proves a player bridge builds one trampoline per callback type, not one per
-// call.
+// call, and that polling builds none.
+//
+// Both players run the poll loop in core, so an await makes one call into the
+// library and no poll passes a continuation across the boundary: the count must
+// not move however many polls run. (It is not zero at the start:
+// `initialize()` registers the `AsyncParser` vtable, which builds some.)
 //
 // A trampoline is permanently leaked by design — the library may invoke the
 // pointer from any thread long after the call that produced it — so the only
@@ -51,11 +56,15 @@ const trampolineCount = (): number =>
   await asyncTest(
     "poll continuation reuses one trampoline across polls",
     async (t) => {
-      // One call first, so the continuation's trampoline is already built when
-      // the baseline is taken. Otherwise the first poll of the loop below
-      // legitimately adds one and the assertion is off by one.
+      const atStart = trampolineCount();
       await alwaysReady();
       const before = trampolineCount();
+      t.assertEqual(
+        before,
+        atStart,
+        `the first poll built ${before - atStart} trampolines ` +
+          `(expected 0: the player runs the loop, so no poll needs one)`,
+      );
 
       for (let i = 0; i < POLLS; i++) {
         await alwaysReady();
@@ -64,10 +73,14 @@ const trampolineCount = (): number =>
       const after = trampolineCount();
       t.assertEqual(
         after,
-        before,
-        `built ${after - before} extra trampolines across ${POLLS} polls ` +
-          `(expected 0: the poll continuation is a module-level const, so ` +
-          `every poll should hit the cache)`,
+        atStart,
+        `built ${after - atStart} trampolines across ${POLLS} polls ` +
+          `(expected 0: the player runs the loop, so no poll builds one)`,
+      );
+      t.assertEqual(
+        (nativeModule() as any).$uniffiFuturesInFlight(),
+        0,
+        `a call is still in flight after every await settled`,
       );
       t.end();
     },
