@@ -95,8 +95,6 @@ const result = await nm.uniffi_foo_fn_sleep(100, status, signal);
 
 An error from Rust lands in `status`, as for a synchronous call, and aborting the signal cancels the future. Registration looks up the four exports `async` names, and fails if one is missing; they need no entry of their own in `functions`.
 
-The poll loop comes from `@ubjs/core`, a peer dependency: install it beside this package with `npm install @ubjs/node @ubjs/core`. A table without `async` fields does not load it.
-
 ## What crosses the boundary
 
 | JS side | Rust side |
@@ -119,7 +117,7 @@ This matters for async Rust code that runs work on background threads but needs 
 ## Building
 
 ```sh
-# Build @ubjs/core's dist, which the async tests load (run from the repository root)
+# Build @ubjs/core's dist, which the generated bindings import (run from the repository root)
 cargo xtask bootstrap yarn
 
 # Install dependencies, which links @ubjs/core, and build the native addon
