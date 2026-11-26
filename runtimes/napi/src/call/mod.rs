@@ -21,8 +21,14 @@
 //!    codegen-emitted lift wrapper consumes the view inside a `try/finally`
 //!    and calls back through `rustbuffer_free` to release the underlying Rust
 //!    allocation, if the view still aliases it.
+//!
+//! An async function's entry, which starts its future and hands it to core's poll loop,
+//! is in [`async_entry`].
 
+mod async_entry;
 mod marshal;
+
+pub(crate) use async_entry::{call_async_entry, on_future_complete};
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -47,9 +53,6 @@ use uniffi_runtime_core::{FfiTypeDesc, Module, PreparedCall};
 ///
 /// `ret_desc`/`ret_size` are resolved once at registration alongside
 /// `arg_types`, so nothing on this path looks the function up a second time.
-///
-/// A `RustBuffer` return is handed off by `ret_views`, which is the registration's
-/// own views except for a future's `complete`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn call_ffi_function(
     env: &napi::Env,
@@ -61,7 +64,6 @@ pub(crate) fn call_ffi_function(
     ret_size: usize,
     has_rust_call_status: bool,
     registration: &Arc<crate::register::Registration>,
-    ret_views: &BufferViews,
 ) -> Result<JsUnknown> {
     let declared_arg_count = arg_types.len();
 
@@ -107,7 +109,7 @@ pub(crate) fn call_ffi_function(
         env,
         ret_desc,
         &ret_bytes[..n],
-        ret_views,
+        &registration.buffer_views,
         module,
         registration,
     )

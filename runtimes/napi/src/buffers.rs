@@ -18,7 +18,8 @@
 //!   only the message bytes; the marker carries the capacity the allocator needs.
 //! - **`0`**: nothing is left to free, so `rustbuffer_free` does nothing. Either the
 //!   allocation was adopted by a callee or released, or the view is V8 memory the runtime
-//!   handed out: an empty return, a future's `complete` result in either mode, or, under
+//!   handed out: an empty return, an async result, which the async entry copies in either
+//!   mode, or, under
 //!   [`BufferViews::Copy`], every `rustbuffer_alloc` view and every return. Lowering
 //!   refuses a non-empty one under [`BufferViews::Alias`], because it cannot tell a dangling
 //!   adopted view from an async result, and copies it under [`BufferViews::Copy`], because
@@ -98,9 +99,9 @@ impl BufferViews {
     /// `TextDecoder.decode` for strings, field-by-field reads for composites).
     ///
     /// Under [`Self::Copy`], and for an empty buffer, the bytes are copied into V8 memory
-    /// and the Rust allocation is released at once. A future's `complete` always hands off
-    /// under [`Self::Copy`]: an async entry resolves with a JS-owned value, and the copy is
-    /// made here, marked 0, because the generated `liftFunc` frees every async result and
+    /// and the Rust allocation is released at once. The async entry always hands its result
+    /// off under [`Self::Copy`]: it resolves with a JS-owned value, and the copy is made here,
+    /// marked 0, because the generated `liftFunc` frees every async result and
     /// `rustbuffer_free` refuses an unmarked view.
     ///
     /// On any error in the handoff, we free the buffer to avoid leaking the

@@ -20,7 +20,7 @@ const nm = UniffiNativeModule.open(libPath("uniffi_napi_test_lib")).register(
 
 const status = { code: 0 };
 const c = new AbortController();
-// The entry's first poll spawns the waker. The drive's own keep-alive timer holds Node open.
+// The entry's first poll spawns the waker. A call in flight holds Node open.
 const p = nm.uniffi_test_fn_future_wake_under_lock(status, c.signal);
 spinUntilWakerEntered(nm);
 // The abort listener calls cancel, which takes the lock the waker holds.
