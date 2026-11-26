@@ -54,7 +54,7 @@ pub fn register(
     library_path: &str,
     definitions: JsObject,
 ) -> Result<(JsObject, Arc<Module>)> {
-    let (spec, async_defs) = spec_from_js::parse_module_spec(&definitions)?;
+    let spec = spec_from_js::parse_module_spec(&definitions)?;
 
     extern "C" fn noop_abort(_: *const c_void) {}
     let module = Module::new(Path::new(library_path), spec, noop_abort, std::ptr::null())
@@ -78,7 +78,11 @@ pub fn register(
     });
 
     // An async entry resolves with a JS-owned value, so a `complete` always copies.
-    let completes: HashSet<&str> = async_defs.iter().map(|d| d.complete.as_str()).collect();
+    let completes: HashSet<&str> = module
+        .async_functions()
+        .values()
+        .map(|d| d.complete.as_str())
+        .collect();
     let ret_views_for = |name: &str| {
         if completes.contains(name) {
             BufferViews::Copy
@@ -101,7 +105,7 @@ pub fn register(
         built.insert(name);
     }
 
-    for name in async_defs.iter().flat_map(|d| d.exports()) {
+    for name in module.async_functions().values().flat_map(|d| d.exports()) {
         if built.insert(name.to_owned()) {
             let js_func = build_function(&env, &module, &registration, name, ret_views_for(name))?;
             result.set_named_property(name, js_func)?;

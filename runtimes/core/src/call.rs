@@ -377,6 +377,7 @@ mod tests {
             functions: Default::default(),
             callbacks: Default::default(),
             structs: Default::default(),
+            async_functions: HashMap::new(),
         };
         let abort: AbortCallbacksFn = noop_abort_callbacks;
         Module::new(&fixture_cdylib_path(), spec, abort, std::ptr::null()).expect("module load")
@@ -398,6 +399,7 @@ mod tests {
             functions,
             callbacks: Default::default(),
             structs: Default::default(),
+            async_functions: HashMap::new(),
         };
         let abort: AbortCallbacksFn = noop_abort_callbacks;
         Module::new(&fixture_cdylib_path(), spec, abort, std::ptr::null()).expect("module load")

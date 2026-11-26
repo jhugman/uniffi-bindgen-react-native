@@ -3,7 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
-use crate::FfiTypeDesc;
+use crate::{AsyncFunctionDef, FfiTypeDesc};
 use std::collections::HashMap;
 
 /// A single field in a struct definition.
@@ -82,6 +82,8 @@ pub struct ModuleSpec {
     pub functions: HashMap<String, FunctionDef>,
     pub callbacks: HashMap<String, CallbackDef>,
     pub structs: HashMap<String, StructDef>,
+    /// Async functions, keyed by the start function's export name.
+    pub async_functions: HashMap<String, AsyncFunctionDef>,
 }
 
 #[cfg(test)]

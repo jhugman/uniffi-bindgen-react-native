@@ -30,6 +30,7 @@ use crate::call::{slot_size_align, ArgLayout};
 use crate::cif::ffi_type_for;
 use crate::ffi_c_types::{RustBufferC, RustBufferOps};
 use crate::ffi_type::desc_from_name;
+use crate::future::AsyncFunctionDef;
 use crate::library::LibraryHandle;
 use crate::spec::{CallbackDef, FunctionDef, ModuleSpec, StructDef};
 use crate::{Error, FfiTypeDesc, Result};
@@ -216,10 +217,11 @@ impl Module {
     /// Open a library, resolve all symbols in `spec`, build CIFs, and return a ready Module.
     pub fn new(
         library_path: &Path,
-        spec: ModuleSpec,
+        mut spec: ModuleSpec,
         abort_callbacks: AbortCallbacksFn,
         abort_user_data: *const c_void,
     ) -> Result<Arc<Self>> {
+        crate::future::add_async_entries(&mut spec)?;
         let path_str = library_path
             .to_str()
             .ok_or_else(|| Error::LibraryOpen("path is not valid UTF-8".into()))?;
@@ -301,6 +303,16 @@ impl Module {
 // ---------------------------------------------------------------------------
 
 impl Module {
+    /// The async functions in the spec, keyed by start function export name.
+    pub fn async_functions(&self) -> &HashMap<String, AsyncFunctionDef> {
+        &self.spec.async_functions
+    }
+
+    /// The async definition of the start function `start_fn`, if it is one.
+    pub fn async_function_def(&self, start_fn: &str) -> Option<&AsyncFunctionDef> {
+        self.spec.async_functions.get(start_fn)
+    }
+
     /// Access the RustBuffer operation function pointers (from_bytes, free).
     pub fn rb_ops(&self) -> &RustBufferOps {
         &self.rb_ops

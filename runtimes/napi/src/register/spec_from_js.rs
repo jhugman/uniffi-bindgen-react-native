@@ -9,11 +9,9 @@ use std::collections::HashMap;
 
 use napi::{JsObject, JsUnknown, Result, ValueType};
 use uniffi_runtime_core::{
-    add_async_entries, desc_from_name, AsyncFunctionDef, CallbackDef, FfiTypeDesc, FunctionDef,
-    ModuleSpec, RustBufferSymbols, StructDef, StructField,
+    desc_from_name, AsyncFunctionDef, CallbackDef, FfiTypeDesc, FunctionDef, ModuleSpec,
+    RustBufferSymbols, StructDef, StructField,
 };
-
-use crate::core_err;
 
 /// Parse an `FfiTypeDesc` from a JS object with shape `{ tag: string, ...params }`.
 fn ffi_type_desc_from_js(obj: &JsObject) -> Result<FfiTypeDesc> {
@@ -49,8 +47,8 @@ fn ffi_type_desc_from_js(obj: &JsObject) -> Result<FfiTypeDesc> {
     }
 }
 
-/// The spec, with every `async:` def's future exports already added, and those defs.
-pub fn parse_module_spec(definitions: &JsObject) -> Result<(ModuleSpec, Vec<AsyncFunctionDef>)> {
+/// The spec, carrying each `async:` def for `Module::new` to register.
+pub fn parse_module_spec(definitions: &JsObject) -> Result<ModuleSpec> {
     let symbols: JsObject = definitions.get_named_property("symbols")?;
     let rustbuffer_symbols = RustBufferSymbols {
         alloc: symbols.get_named_property::<String>("rustbuffer_alloc")?,
@@ -58,18 +56,17 @@ pub fn parse_module_spec(definitions: &JsObject) -> Result<(ModuleSpec, Vec<Asyn
         from_bytes: symbols.get_named_property::<String>("rustbuffer_from_bytes")?,
     };
 
-    let (functions, async_defs) = parse_functions(definitions)?;
+    let (functions, async_functions) = parse_functions(definitions)?;
     let callbacks = parse_callbacks(definitions)?;
     let structs = parse_structs(definitions)?;
 
-    let mut spec = ModuleSpec {
+    Ok(ModuleSpec {
         rustbuffer_symbols,
         functions,
         callbacks,
         structs,
-    };
-    add_async_entries(&mut spec, &async_defs).map_err(core_err)?;
-    Ok((spec, async_defs))
+        async_functions,
+    })
 }
 
 /// A function's `async: { poll, cancel, complete, free, ret }`, if it has one.
@@ -92,9 +89,12 @@ fn parse_async(f: &JsObject) -> Result<Option<AsyncFunctionDef>> {
 
 fn parse_functions(
     defs: &JsObject,
-) -> Result<(HashMap<String, FunctionDef>, Vec<AsyncFunctionDef>)> {
+) -> Result<(
+    HashMap<String, FunctionDef>,
+    HashMap<String, AsyncFunctionDef>,
+)> {
     let mut out = HashMap::new();
-    let mut async_defs = Vec::new();
+    let mut async_defs = HashMap::new();
     let functions: JsObject = defs.get_named_property("functions")?;
     let names = functions.get_property_names()?;
     let len = names.get_array_length()?;
@@ -115,7 +115,9 @@ fn parse_functions(
         let ret_obj: JsObject = f.get_named_property("ret")?;
         let ret = ffi_type_desc_from_js(&ret_obj)?;
         let has_rust_call_status: bool = f.get_named_property("hasRustCallStatus")?;
-        async_defs.extend(parse_async(&f)?);
+        if let Some(def) = parse_async(&f)? {
+            async_defs.insert(name.clone(), def);
+        }
         out.insert(
             name,
             FunctionDef {

@@ -88,6 +88,7 @@ pub(crate) fn test_module(
         functions: Default::default(),
         callbacks,
         structs,
+        async_functions: HashMap::new(),
     };
     let abort: AbortCallbacksFn = noop_abort_callbacks;
     Module::new(&fixture_cdylib_path(), spec, abort, std::ptr::null()).expect("module load")
@@ -108,6 +109,7 @@ pub(crate) fn test_module_with_counting_abort(
         functions: Default::default(),
         callbacks,
         structs,
+        async_functions: HashMap::new(),
     };
     let abort: AbortCallbacksFn = counting_abort_callbacks;
     let user_data = counter as *const AtomicUsize as *const c_void;
