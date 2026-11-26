@@ -21,6 +21,7 @@ use super::{lower_args, marshal, return_to_js, write_status};
 use crate::buffers::BufferViews;
 use crate::core_err;
 use crate::future_host::{self, FutureHostState};
+use crate::napi_utils::{clear_pending_exception, take_pending_exception};
 use crate::register::Registration;
 
 const ABANDONED: &str = "uniffi: the library was unloaded while this call was in flight";
@@ -56,8 +57,16 @@ pub(crate) fn call_async_entry(
 ) -> Result<JsObject> {
     let raw_env = env.raw();
     let argc = arg_types.len();
-    // Read before the future starts, so a missing status throws with nothing to clean up.
-    let status: JsObject = ctx.get(argc)?;
+    // Checked before the future starts, so a missing or non-object status throws with nothing
+    // to clean up.
+    let status: JsUnknown = ctx.get(argc)?;
+    if status.get_type()? != ValueType::Object {
+        return Err(napi::Error::from_reason(format!(
+            "async function {fn_name} needs a status object after its arguments"
+        )));
+    }
+    // SAFETY: an object, just checked, in the env of this call.
+    let status: JsObject = unsafe { status.cast() };
     let signal = signal_arg(ctx, argc + 1)?;
 
     let mut call = module.prepare_call(fn_name).map_err(core_err)?;
@@ -109,6 +118,10 @@ pub(crate) fn call_async_entry(
             return Err(core_err(e));
         }
     };
+    // The first poll ran inside `drive_future`. Cleared as a later poll's is, so the caller
+    // gets the Promise rather than an exception with the call still in flight behind it.
+    // SAFETY: `raw_env` is the live env of this call, on its own thread.
+    unsafe { clear_pending_exception(raw_env, "an async call's first poll") };
 
     if let Some(signal) = signal {
         // A failure here throws, so the call is cancelled rather than left running unseen;
@@ -222,22 +235,18 @@ pub(crate) extern "C" fn on_future_complete(
     // drain microtask or a threadsafe function call: either way inside a napi callback of
     // this live env, with a handle scope open.
     let env = unsafe { Env::from_raw(raw_env) };
+    // A sync callback reached from this task's `complete` or `free`, such as a JS object's
+    // drop, may have thrown. That would fail every napi call below, so the status and result
+    // would be lost; a failing free never decided a call's outcome before either.
+    // SAFETY: as for `env` above.
+    unsafe { clear_pending_exception(raw_env, "a callback during a future's complete or free") };
 
     let value = if outcome == FUTURE_COMPLETED {
         completed_value(&env, &call, status, ret, ret_len)
     } else {
         Err(napi::Error::from_reason(ABANDONED))
     };
-    // SAFETY: `deferred` came from `napi_create_promise` on this env, and settling it here is
-    // the only time it is used.
-    unsafe {
-        match value {
-            Ok(value) => napi::sys::napi_resolve_deferred(raw_env, call.deferred, value),
-            Err(e) => {
-                napi::sys::napi_reject_deferred(raw_env, call.deferred, rejection(raw_env, e))
-            }
-        };
-    }
+    settle(raw_env, call.deferred, value);
 
     if let Some((signal, listener)) = call.abort {
         remove_listener(raw_env, signal, listener);
@@ -246,8 +255,40 @@ pub(crate) extern "C" fn on_future_complete(
     }
     delete_ref(raw_env, call.status);
     // A task must not leave an exception behind: the drain would throw it out of a microtask.
-    take_pending_exception(raw_env);
+    // SAFETY: as for `env` above.
+    unsafe { take_pending_exception(raw_env) };
     call.host.call_finished(&env);
+}
+
+/// Resolves or rejects `deferred`, which this frees.
+///
+/// No exception is pending when it settles: one raised while making the value rejects the
+/// call instead. That is what lets a failure here go unretried. napi refuses to settle with
+/// an exception pending, and leaves the deferred alive; any later failure comes after napi
+/// has freed it, so a second attempt would use freed memory.
+fn settle(
+    raw_env: napi::sys::napi_env,
+    deferred: napi::sys::napi_deferred,
+    value: Result<napi::sys::napi_value>,
+) {
+    // SAFETY: `raw_env` is live (see `on_future_complete`).
+    let value = match (value, unsafe { take_pending_exception(raw_env) }) {
+        (Ok(value), None) => Ok(value),
+        (_, Some(exception)) => Err(exception),
+        (Err(e), None) => Err(rejection(raw_env, e)),
+    };
+    // SAFETY: `deferred` came from `napi_create_promise` on this env, and this is the only
+    // place it is settled.
+    let _status = unsafe {
+        match value {
+            Ok(value) => napi::sys::napi_resolve_deferred(raw_env, deferred, value),
+            Err(reason) => napi::sys::napi_reject_deferred(raw_env, deferred, reason),
+        }
+    };
+    #[cfg(debug_assertions)]
+    if _status != napi::sys::Status::napi_ok {
+        eprintln!("uniffi-runtime-napi: could not settle an async call's Promise: {_status}");
+    }
 }
 
 /// Writes `complete`'s status into the call's status object, and converts its return.
@@ -294,11 +335,8 @@ fn completed_value(
     Ok(unsafe { value?.raw() })
 }
 
-/// The value to reject with: the exception `err` left pending, or a plain `Error`.
+/// A plain `Error` carrying `err`'s reason, without napi-rs's `code` property.
 fn rejection(raw_env: napi::sys::napi_env, err: napi::Error) -> napi::sys::napi_value {
-    if let Some(exception) = take_pending_exception(raw_env) {
-        return exception;
-    }
     let mut message = std::ptr::null_mut();
     let mut error = std::ptr::null_mut();
     // SAFETY: `raw_env` is live (see `on_future_complete`), and the out-pointers are locals.
@@ -312,21 +350,6 @@ fn rejection(raw_env: napi::sys::napi_env, err: napi::Error) -> napi::sys::napi_
         napi::sys::napi_create_error(raw_env, std::ptr::null_mut(), message, &mut error);
     }
     error
-}
-
-/// Clears and returns the pending exception, if there is one.
-fn take_pending_exception(raw_env: napi::sys::napi_env) -> Option<napi::sys::napi_value> {
-    let mut pending = false;
-    let mut exception = std::ptr::null_mut();
-    // SAFETY: `raw_env` is the live env of the current napi call; the out-pointers are locals.
-    unsafe {
-        napi::sys::napi_is_exception_pending(raw_env, &mut pending);
-        if !pending {
-            return None;
-        }
-        napi::sys::napi_get_and_clear_last_exception(raw_env, &mut exception);
-    }
-    Some(exception)
 }
 
 /// Calls `signal.removeEventListener("abort", listener)`, ignoring any failure: the call has
@@ -354,7 +377,8 @@ fn remove_listener(
         Ok(())
     })();
     if removed.is_err() {
-        take_pending_exception(raw_env);
+        // SAFETY: `raw_env` is live (see `on_future_complete`).
+        unsafe { take_pending_exception(raw_env) };
     }
 }
 

@@ -19,11 +19,10 @@
 //! - **`0`**: nothing is left to free, so `rustbuffer_free` does nothing. Either the
 //!   allocation was adopted by a callee or released, or the view is V8 memory the runtime
 //!   handed out: an empty return, an async result, which the async entry copies in either
-//!   mode, or, under
-//!   [`BufferViews::Copy`], every `rustbuffer_alloc` view and every return. Lowering
-//!   refuses a non-empty one under [`BufferViews::Alias`], because it cannot tell a dangling
-//!   adopted view from an async result, and copies it under [`BufferViews::Copy`], because
-//!   nothing is adopted there.
+//!   mode, or, under [`BufferViews::Copy`], every `rustbuffer_alloc` view and every return.
+//!   Lowering refuses a non-empty one under [`BufferViews::Alias`], because it cannot tell a
+//!   dangling adopted view from an async result, and copies it under [`BufferViews::Copy`],
+//!   because nothing is adopted there.
 
 use std::ffi::c_void;
 

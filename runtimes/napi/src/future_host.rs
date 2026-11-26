@@ -99,8 +99,23 @@ impl FutureHostState {
         // Cleared before the swap, so a task scheduled after the swap always queues a drain.
         self.drain_queued.store(false, Ordering::Release);
         let tasks = mem::take(&mut *self.queue());
+        let ok = napi::sys::Status::napi_ok;
         for (task, task_data) in tasks {
+            // A scope per task: under the callback's one scope, every task of a long burst
+            // would keep its values, result copies included, alive until the drain returned.
+            let mut scope = std::ptr::null_mut();
+            // SAFETY: the drain runs on the owner thread, inside the drain function's or the
+            // threadsafe function's napi callback on this live env.
+            let scoped =
+                unsafe { napi::sys::napi_open_handle_scope(self.raw_env, &mut scope) == ok };
             task(task_data as *mut c_void);
+            // SAFETY: as above; `scope` is the innermost open scope when `scoped`.
+            unsafe {
+                clear_task_exception(self.raw_env);
+                if scoped {
+                    napi::sys::napi_close_handle_scope(self.raw_env, scope);
+                }
+            }
         }
     }
 
@@ -156,6 +171,25 @@ impl FutureHostState {
     }
 }
 
+/// Clears an exception a task left pending.
+///
+/// A sync callback reached during a poll has its own throw cleared where it is called, but
+/// reading the status or result it handed back can still raise one, through a getter or a
+/// proxy, and nothing in the task catches that. Left pending, it would make the next task's napi calls fail, so that call rejects with an
+/// exception it never raised; or it would be thrown out of the drain microtask as uncaught,
+/// or out of the threadsafe function, where napi-rs makes it fatal. Core does not say which
+/// call a task belongs to, so the exception cannot reject its own call either.
+///
+/// # Safety
+///
+/// `raw_env` must be the live env of the current napi call, on its own thread.
+unsafe fn clear_task_exception(raw_env: napi::sys::napi_env) {
+    // SAFETY: as this function's own contract.
+    unsafe {
+        crate::napi_utils::clear_pending_exception(raw_env, "a callback during a future task")
+    };
+}
+
 /// The state at `addr`, an address `create` took before writing it.
 ///
 /// # Safety
@@ -188,7 +222,11 @@ pub(crate) fn create(env: &Env) -> napi::Result<&'static FutureHostState> {
     let mut tsfn =
         noop.create_threadsafe_function(0, move |ctx: ThreadSafeCallContext<Posted>| {
             match ctx.value {
-                Posted::Task(task, task_data) => task(task_data as *mut c_void),
+                Posted::Task(task, task_data) => {
+                    task(task_data as *mut c_void);
+                    // SAFETY: `ctx.env` is the live env of this threadsafe function call.
+                    unsafe { clear_task_exception(ctx.env.raw()) };
+                }
                 // SAFETY: nothing is posted before `create` has written the state and handed
                 // it out.
                 Posted::Drain => unsafe { state_at(addr) }.drain(),

@@ -514,3 +514,60 @@ pub unsafe fn free_rustbuffer(rb: RustBufferC, free_ptr: *const c_void) {
         unsafe { free_fn(rb, &mut status as *mut _) };
     }
 }
+
+/// Clears and returns the pending JS exception, if there is one.
+///
+/// # Safety
+///
+/// `raw_env` must be the live env of the current napi call, on its own thread.
+pub unsafe fn take_pending_exception(
+    raw_env: napi::sys::napi_env,
+) -> Option<napi::sys::napi_value> {
+    let mut pending = false;
+    let mut exception = std::ptr::null_mut();
+    // SAFETY: `raw_env` is live and on this thread (precondition); the out-pointers are locals.
+    unsafe {
+        napi::sys::napi_is_exception_pending(raw_env, &mut pending);
+        if !pending {
+            return None;
+        }
+        napi::sys::napi_get_and_clear_last_exception(raw_env, &mut exception);
+    }
+    Some(exception)
+}
+
+/// Clears a JS exception that `what` left pending, logging it in debug builds.
+///
+/// Native code that runs several pieces of work in one napi callback needs this between
+/// them: a pending exception makes every later napi call in the callback fail, and is thrown
+/// out of the callback when it returns, far from whatever raised it.
+///
+/// # Safety
+///
+/// As for [`take_pending_exception`].
+pub unsafe fn clear_pending_exception(raw_env: napi::sys::napi_env, what: &str) {
+    // SAFETY: as this function's own contract.
+    let Some(_exception) = (unsafe { take_pending_exception(raw_env) }) else {
+        return;
+    };
+    #[cfg(debug_assertions)]
+    {
+        // SAFETY: `_exception` is a live value just taken from `raw_env`.
+        let shown = unsafe {
+            <napi::JsUnknown as napi::NapiValue>::from_raw_unchecked(raw_env, _exception)
+        }
+        .coerce_to_string()
+        .and_then(|s| s.into_utf8())
+        .and_then(|s| s.into_owned());
+        // SAFETY: as above; coercing can throw, and that exception is not wanted either.
+        unsafe { take_pending_exception(raw_env) };
+        match shown {
+            Ok(shown) => {
+                eprintln!("uniffi-runtime-napi: {what} threw, and it was dropped: {shown}")
+            }
+            Err(_) => eprintln!("uniffi-runtime-napi: {what} threw, and it was dropped"),
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = what;
+}

@@ -65,6 +65,22 @@ test("a future ready on its first poll resolves before a timer queued just befor
   assert.deepStrictEqual(order, ["future", "timer"]);
 });
 
+// Every poll after the first runs from a task, so this fails if those tasks are posted to the
+// event loop rather than queued as microtasks: while microtasks keep coming, no posted task
+// runs. A timer queued before the call cannot tell the two apart, because Node runs a task
+// posted from inside a posted task in the same turn.
+test("a future that wakes itself settles without leaving the microtask queue", async () => {
+  let done = false;
+  const p = nm.uniffi_test_fn_future_yield(3, { code: 0 }, undefined).finally(() => {
+    done = true;
+  });
+  for (let i = 0; i < 1000 && !done; i++) {
+    await null;
+  }
+  assert.ok(done, "the call needed the event loop to settle");
+  assert.strictEqual(await p, 3);
+});
+
 // Polling inline until the future stops waking itself would run all 50 polls before another
 // microtask, leaving the counter at about 1.
 test("a future that wakes itself lets other microtasks run between its polls", async () => {
@@ -73,13 +89,24 @@ test("a future that wakes itself lets other microtasks run between its polls", a
   const p = nm.uniffi_test_fn_future_yield(50, status, undefined).finally(() => {
     done = true;
   });
+  // Bounded, so a call that needs the event loop fails here rather than spinning.
   let ticks = 0;
-  while (!done) {
+  while (!done && ticks < 10_000) {
     ticks++;
     await null;
   }
+  assert.ok(done, "the call needed the event loop to settle");
   assert.strictEqual(await p, 50);
   assert.strictEqual(status.code, 0);
   assert.ok(ticks >= 25, `only ${ticks} microtasks ran beside 50 polls`);
   assert.strictEqual(liveFutures(), 0);
+});
+
+test("a status that is not an object throws before the future starts", () => {
+  const before = liveFutures();
+  assert.throws(
+    () => nm.uniffi_test_fn_future_u32(7, 0, undefined),
+    /needs a status object/,
+  );
+  assert.strictEqual(liveFutures(), before);
 });
