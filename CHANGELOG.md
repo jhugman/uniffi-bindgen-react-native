@@ -29,6 +29,7 @@ Run a native UniFFI library in an Electron utility process, and call it from a s
 
 - `@ubjs/node` ships its TypeScript types, and ESM named imports of all its exports work.
 - An `@ubjs/worker` `ChannelPort` may carry a `closed` promise. When it settles, pending calls reject with `ChannelClosedError`.
+- `@ubjs/core` exports `RegisteredPlayer`, `Player<D>` and `AsyncPlayer<D>`; `@ubjs/node`, `@ubjs/wasm` and `@ubjs/worker` keep their names as aliases.
 
 ### Fixes
 

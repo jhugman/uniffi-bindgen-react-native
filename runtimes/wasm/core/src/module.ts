@@ -3,6 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
+import type { RegisteredPlayer } from "@ubjs/core";
 import { Memory } from "./memory.js";
 import { Scratch } from "./scratch.js";
 import { compileStructLayout, type StructLayout } from "./marshal.js";
@@ -28,10 +29,7 @@ export type WasmSource =
 
 /** What `registerSync` returns: a function per definition, and the buffer
  * pair the runtime answers itself, as `@ubjs/worker`'s receiver needs. */
-export type NativeModuleInterface = Record<string, (...args: any[]) => any> & {
-  rustbuffer_alloc(n: number): Uint8Array;
-  rustbuffer_free(view: Uint8Array): void;
-};
+export type NativeModuleInterface = RegisteredPlayer;
 
 const REQUIRED_EXPORTS = ["__ubrn_alloc", "__ubrn_free", "memory"] as const;
 

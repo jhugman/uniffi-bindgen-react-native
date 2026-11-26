@@ -7,6 +7,7 @@
 import type {
   FfiType as CoreFfiType,
   ModuleDefinitions,
+  RegisteredPlayer,
 } from "@ubjs/core" with { "resolution-mode": "import" };
 export {
   resolveLibPath,
@@ -15,10 +16,7 @@ export {
 } from "./typescript/dist/resolve-lib.js";
 
 /** What @ubjs/wasm's registerSync returns; structurally @ubjs/worker's RegisteredPlayer. */
-export type NativeModuleInterface = Record<string, (...args: any[]) => any> & {
-  rustbuffer_alloc(n: number): Uint8Array;
-  rustbuffer_free(view: Uint8Array): void;
-};
+export type NativeModuleInterface = RegisteredPlayer;
 
 /** A table for register(). A library with no callbacks or no structs may leave them out. */
 export type RegisterDefinitions = Omit<
