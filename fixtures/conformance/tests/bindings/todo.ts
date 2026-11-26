@@ -10,4 +10,10 @@
 // stale.
 import type { TodoList } from "@/conformance";
 
-export const TODO: TodoList = { napi: {}, wasm2: {}, jsi2: {} };
+export const TODO: TodoList = {
+  napi: {},
+  wasm2: {},
+  jsi2: {},
+  "async-wasm": {},
+  "async-napi": {},
+};

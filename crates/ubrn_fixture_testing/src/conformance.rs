@@ -163,6 +163,34 @@ pub(crate) fn run_filtered(run: impl FnOnce(Option<&str>) -> Result<(), String>)
     }
 }
 
+/// A flavour's two public entry points, over the
+/// `run_rung(crate_name, test_script, target_tmpdir, filter) -> Result<(), String>`
+/// its module defines. Every flavour pairs them the same way, so only
+/// `run_rung` differs.
+macro_rules! conformance_entry_points {
+    () => {
+        /// Run a conformance rung script under this flavor, and check its summary.
+        ///
+        /// Called from `build_conformance_testcases!`-generated `#[test]` functions.
+        pub fn run_conformance(crate_name: &str, test_script: &str, target_tmpdir: &str) {
+            $crate::conformance::run_filtered(|filter| {
+                run_rung(crate_name, test_script, target_tmpdir, filter)
+            });
+        }
+
+        /// As [`run_conformance`], but unfiltered, and returning the failure so a
+        /// selftest can expect one.
+        pub fn try_run_conformance(
+            crate_name: &str,
+            test_script: &str,
+            target_tmpdir: &str,
+        ) -> Result<(), String> {
+            run_rung(crate_name, test_script, target_tmpdir, None)
+        }
+    };
+}
+pub(crate) use conformance_entry_points;
+
 /// Run `tsx <args> <test_script>` against the wall clock, and check its summary.
 pub(crate) fn run_rung_script(args: &[&str], test_script: &str) -> Result<(), String> {
     let tsx = crate::paths::node_modules_bin().join("tsx");
