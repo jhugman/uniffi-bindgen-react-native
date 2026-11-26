@@ -21,11 +21,18 @@ bypassed the library throws at import.
 
 ### Versions
 
-Async calls run on a loop inside `@ubjs/react-native`, which queues its work
-with the JSI runtime's `queueMicrotask`. That needs **React Native 0.75 or
-later**, the first release whose `jsi.h` declares it, and the package's peer
-range says so. Regenerate your bindings and upgrade `@ubjs/react-native` to the
-same release together: bindings generated for this release against an older
+Async calls run on a loop inside `@ubjs/react-native`, which queues its work on
+React Native's microtask queue. That needs **React Native 0.77 or later, on the
+new architecture**, with the microtask queue on, which is the default there.
+The package's peer range says 0.77.
+
+Without the queue, async calls fail rather than run late. On Hermes, each one
+throws "uniffi: async calls need React Native's microtask queue" and starts
+nothing. On JSC with microtasks off, the player cannot tell, and async calls
+never settle. Sync calls work either way.
+
+Regenerate your bindings and upgrade `@ubjs/react-native` to the same release
+together: bindings generated for this release against an older
 `@ubjs/react-native` throw `IncompatiblePlayer` on the first async call.
 
 ## For library authors

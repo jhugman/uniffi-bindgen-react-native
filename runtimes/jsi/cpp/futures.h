@@ -27,10 +27,12 @@ namespace ubrn_futures {
 struct FutureHostState;
 
 // The host for one registered module, made on its JS thread once `info` is
-// bound to its runtime and owned by the root that disarms it. Leaked: a
-// continuation that passed core's checks just before the runtime went away can
-// still reach schedule afterwards, and everything schedule reads must still be
-// there.
+// bound to its runtime. Leaked: a continuation that passed core's checks just
+// before the runtime went away can still reach schedule afterwards, and
+// everything schedule reads must still be there.
+//
+// Probes the runtime's microtask queue once. Async calls need it, so an entry
+// on a runtime without one throws rather than starting a future.
 FutureHostState *createFutureHost(jsi::Runtime &rt,
                                   const ubrn_cb::ModuleCallbackInfo &info);
 

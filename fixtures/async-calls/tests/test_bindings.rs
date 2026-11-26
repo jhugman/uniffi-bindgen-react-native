@@ -7,4 +7,7 @@ ubrn_macros::build_foreign_language_testcases! {
     "tests/bindings/test_async_calls.ts" => [Jsi, Wasm, Napi, Wasm2, Jsi2],
     "tests/bindings/test_async_calls_async.ts" => [AsyncWasm, AsyncNapi, AsyncElectron],
     "tests/bindings/test_async_timing.ts" => [Napi, Wasm2, Jsi2],
+    // Jsi2 only: the harness runs it on a Hermes runtime without a microtask
+    // queue, which the player refuses async calls on.
+    "tests/bindings/test_async_no_microtasks.ts" => [Jsi2],
 }

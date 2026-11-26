@@ -44,9 +44,17 @@ struct FutureHostState {
   // The JS function queueMicrotask is given. Leaked with the state, so it is
   // never released into a runtime that has gone.
   std::shared_ptr<jsi::Function> drain;
+  // Whether this runtime accepted a microtask when the host was made. Without
+  // a queue, every poll would wait for a posted task, after timers and UI work,
+  // so the async entry refuses to start a call instead.
+  bool hasMicrotaskQueue = false;
 };
 
 namespace {
+
+const char *const kNeedsMicrotasks =
+    "uniffi: async calls need React Native's microtask queue (React Native "
+    "0.77 or later, new architecture)";
 
 const char *const kAbandoned =
     "uniffi: the library was unloaded while this call was in flight";
@@ -63,7 +71,6 @@ struct AsyncCall {
   std::shared_ptr<jsi::Function> listener;
   uint8_t retTag = UBRN_TY_VOID;
   UbrnJsiModule *module = nullptr;
-  FutureHostState *host = nullptr;
 };
 
 bool isAborted(const std::shared_ptr<ubrn_cb::AbortState> &state) {
@@ -97,25 +104,33 @@ void drainTasks(FutureHostState *s) {
   }
 }
 
-// The drain as a posted task, for a runtime that refused the microtask.
+// The drain as a posted task, for a runtime that refused the microtask. The
+// entry checks for a microtask queue before it starts a call, so this is only
+// reached if the runtime refuses one later.
 void postDrain(FutureHostState *s) {
-  // A host that gave no invoker has no way to run JS later: the queued tasks
-  // are dropped, and their calls never settle.
-  if (s->callInvoker == nullptr) {
-    return;
-  }
-  auto abortState = s->abortState;
-  s->callInvoker->invokeAsync([s, abortState](jsi::Runtime &) {
-    try {
-      // As for a posted task: a runtime torn down since the post is not
-      // touched.
-      if (isAborted(abortState)) {
-        return;
-      }
-      drainTasks(s);
-    } catch (...) {
+  try {
+    if (s->callInvoker != nullptr) {
+      auto abortState = s->abortState;
+      s->callInvoker->invokeAsync([s, abortState](jsi::Runtime &) {
+        try {
+          // As for a posted task: a runtime torn down since the post is not
+          // touched.
+          if (isAborted(abortState)) {
+            return;
+          }
+          drainTasks(s);
+        } catch (...) {
+        }
+      });
+      return;
     }
-  });
+  } catch (...) {
+  }
+  // No drain is on its way. Left set, drainQueued would stop every later task
+  // on this thread queueing one, and the module's calls would wedge; cleared,
+  // the next schedule tries again and takes these tasks with its own.
+  std::lock_guard<std::mutex> lk(s->mtx);
+  s->drainQueued = false;
 }
 
 // Runs task(taskData) soon on the JS thread, and never before returning. Each
@@ -338,6 +353,18 @@ FutureHostState *createFutureHost(jsi::Runtime &rt,
             }
             return jsi::Value::undefined();
           }));
+  // Hermes throws when the runtime has no microtask queue; a runtime that has
+  // one runs this no-op with its next microtasks. JSC with microtasks off
+  // accepts the probe and never drains it, which no probe can tell apart.
+  try {
+    rt.queueMicrotask(jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "uniffiProbeMicrotasks"), 0,
+        [](jsi::Runtime &, const jsi::Value &, const jsi::Value *,
+           size_t) -> jsi::Value { return jsi::Value::undefined(); }));
+    state->hasMicrotaskQueue = true;
+  } catch (...) {
+    state->hasMicrotaskQueue = false;
+  }
   return state.release();
 }
 
@@ -373,6 +400,9 @@ jsi::Value callAsyncEntry(jsi::Runtime &rt, UbrnJsiModule *m,
     throw jsi::JSError(rt, "uniffi jsi player: async function " + info.name +
                                " was registered without a future host");
   }
+  if (!host->hasMicrotaskQueue) {
+    throw jsi::JSError(rt, kNeedsMicrotasks);
+  }
   uint8_t handle[sizeof(uint64_t)] = {};
   if (info.retSize != sizeof(handle)) {
     throw jsi::JSError(rt, "uniffi jsi player: async function " + info.name +
@@ -385,7 +415,6 @@ jsi::Value callAsyncEntry(jsi::Runtime &rt, UbrnJsiModule *m,
   call->status = std::make_shared<jsi::Object>(args[nDeclared].getObject(rt));
   call->retTag = info.asyncRetTag;
   call->module = m;
-  call->host = host;
   AsyncCall *raw = call.get();
   // The Promise constructor calls its executor once, before it returns, so the
   // raw pointer is live whenever the executor runs.
