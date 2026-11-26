@@ -14,7 +14,6 @@ use std::collections::VecDeque;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use uniffi_runtime_core::ffi_c_types::RustCallStatusC;
 use uniffi_runtime_core::{FutureTaskFn, FUTURE_COMPLETED};
@@ -235,6 +234,28 @@ fn start(m: *mut UbrnJsiModule, start_fn: &str, args: &[u32]) -> u64 {
     u64::from_ne_bytes(out)
 }
 
+/// Calls a future export that takes the future's handle and returns nothing.
+fn call_with_handle(m: *mut UbrnJsiModule, export: &str, handle: u64) {
+    let name = c(export);
+    let arg_ptrs = [&handle as *const u64 as *const u8];
+    let arg_sizes = [size_of::<u64>()];
+    // SAFETY: `m` is live; `name` is a live CString; the one argument points
+    // at a live `u64`; nothing is written back.
+    let rc = unsafe {
+        ubrn_jsi_call(
+            m,
+            name.as_ptr(),
+            arg_ptrs.as_ptr(),
+            arg_sizes.as_ptr(),
+            1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert_eq!(rc, 0, "call {export}");
+}
+
 /// Drives `start_fn`'s future with `host`, returning the call id, or 0 and
 /// the error written.
 fn drive(
@@ -317,19 +338,26 @@ fn cancel_through_the_c_abi_completes_as_cancelled() {
 #[test]
 fn disarm_before_a_wake_reports_nothing() {
     let m = register_all();
+    // The same library registered again, to reach the future once `m` is
+    // disarmed.
+    let probe = register_all();
     let host = FakeHost::new();
-    let handle = start(m, "uniffi_test_fn_future_from_thread", &[1, 50]);
-    let (id, err) = drive(m, "uniffi_test_fn_future_from_thread", handle, &host.host());
+    let handle = start(m, "uniffi_test_fn_future_parked", &[]);
+    let (id, err) = drive(m, "uniffi_test_fn_future_parked", handle, &host.host());
     assert_ne!(id, 0, "drive failed: {err}");
 
     // SAFETY: `m` is a live module.
     unsafe { ubrn_jsi_disarm(m) };
-    std::thread::sleep(Duration::from_millis(100));
+    // The library's cancel export calls the continuation the first poll left
+    // with the future, so the wake lands here, after the disarm, and not when
+    // a timer says.
+    call_with_handle(probe, "uniffi_test_rust_future_cancel", handle);
     assert_eq!(host.queued(), 0, "the late wake schedules nothing");
     host.run_all();
     assert_eq!(host.completed(), 0, "a disarmed call is never reported");
     assert_eq!(in_flight(m), 0);
     free(m);
+    free(probe);
 }
 
 #[test]
