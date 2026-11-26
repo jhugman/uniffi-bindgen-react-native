@@ -13,17 +13,17 @@
 //
 // A trampoline is permanently leaked by design — the library may invoke the
 // pointer from any thread long after the call that produced it — so the only
-// thing keeping that bounded is reuse. `rust_future_poll_*` passes its
-// continuation on every poll, so without reuse an await leaks a CbUserData and
-// a libffi closure per poll: measured at ~720 bytes, reaching 295 MB RSS over
-// 400k polls and still climbing linearly. A callback can also arrive as a struct
-// field: every async foreign method returns a struct whose `free` is a callback,
-// the same module-level function each time.
+// thing keeping that bounded is reuse. A callback can arrive as a struct field:
+// every async foreign method returns a struct whose `free` is a callback, the
+// same module-level function each time. Bindings that drive the poll loop
+// themselves also pass `rust_future_poll_*` its continuation on every poll;
+// without reuse that leaked about 720 bytes per poll, reaching 295 MB RSS over
+// 400k polls and still climbing linearly.
 //
 // The count is asserted rather than the memory. RSS is too noisy to assert on,
-// and nothing else observable moves: the continuation is a module-level const,
-// so the leak pins the same JS function object every time and neither the
-// Hermes heap nor any allocator count changes. `$uniffiTrampolineCount` is a
+// and nothing else observable moves: the leak pins the same module-level JS
+// function every time, so neither the Hermes heap nor any allocator count
+// changes. `$uniffiTrampolineCount` is a
 // diagnostic both player bridges expose for exactly this reason, counting
 // builds at core's single build point.
 //
@@ -54,7 +54,7 @@ const trampolineCount = (): number =>
 
 (async () => {
   await asyncTest(
-    "poll continuation reuses one trampoline across polls",
+    "polling builds no trampoline",
     async (t) => {
       const atStart = trampolineCount();
       await alwaysReady();

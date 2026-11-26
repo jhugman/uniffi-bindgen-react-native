@@ -201,7 +201,8 @@ buildModuleObject(jsi::Runtime &rt, UbrnJsiModule *handle,
   //
   // Diagnostic only; codegen never calls it. It exists because the per-call
   // trampoline leak it guards against is invisible from JS: the leaked
-  // CbUserData pins the same continuation function object every time, so
+  // CbUserData pins the same JS function every time (a vtable's `free`, or the
+  // poll continuation that bindings driving the loop themselves pass), so
   // neither the Hermes heap nor any allocator count moves, and the only
   // symptom is native RSS. Exposing the count lets a fixture assert the
   // invariant directly — one trampoline per callback type, not one per call.

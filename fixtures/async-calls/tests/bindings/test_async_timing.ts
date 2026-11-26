@@ -27,10 +27,12 @@ myModule.initialize();
       order.push("future");
       await new Promise((r) => setTimeout(r, 10));
       t.assertEqual(order.join(","), "future,timer");
-      // The player runs the poll loop, so this module, which registers no
-      // vtable, builds no trampoline. Wasm2 has no such diagnostic.
+      // A player that runs the poll loop in core builds no trampoline for
+      // this module, which registers no vtable. Wasm2 runs its loop in
+      // TypeScript and hands Rust a continuation, which is a trampoline; it is
+      // told apart by having no `$uniffiFuturesInFlight`.
       const native = nativeModule() as any;
-      if (typeof native.$uniffiTrampolineCount === "function") {
+      if (typeof native.$uniffiFuturesInFlight === "function") {
         t.assertEqual(native.$uniffiTrampolineCount(), 0);
       }
       t.end();
