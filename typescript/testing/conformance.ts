@@ -21,7 +21,7 @@ export interface ConformanceHost {
   filter?: string;
   /** Never runs the generated initialize(). */
   open(): Promise<RegisteredPlayer>;
-  /** A new instance, where the flavour can make one (wasm2). */
+  /** A new instance, where the flavour can make one (wasm2, async-wasm). */
   fresh?(): Promise<RegisteredPlayer>;
   /** Ends every player this host opened, including fresh ones. */
   close?(): void | Promise<void>;

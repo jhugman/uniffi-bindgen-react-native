@@ -79,8 +79,11 @@ defineCase({
   profiles: ALL,
   needs: [],
   leakCheck: true,
-  // Pins that the clone lands before the free: had the free overtaken it, the
-  // object would already be gone and the in-flight count would read `before`.
+  // Pins that the clone lands before the free. The in-flight count shows it,
+  // given that the count is read after the free (the port keeps them in
+  // order): it reads `before + 1` only if the clone landed first. The final
+  // `live_counters()` reading `before` is what shows `get` consumed the
+  // clone's reference.
   // It cannot pin a `get` overtaking the clone or the free; that would be a
   // use-after-free, which no counter observes reliably. uniffi's clone returns
   // the handle it was given, so every message carries the same `h`; the live
