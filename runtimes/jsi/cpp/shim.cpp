@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "call.h"
 #include "callbacks.h" // Rust -> JS callback machinery (vtable building, the three fns)
 #include "finalization.h"    // createFinalizationRegistry, for objects JS drops
 #include "ubrn_jsi.h"        // from runtimes/jsi/include
@@ -28,19 +29,8 @@ namespace {
 
 // The C++ mirror of core::RustCallStatusC lives in callbacks.h
 // (ubrn_cb::RustCallStatus) and is shared with the Rust->JS vtable path.
+using ubrn_call::FnInfo;
 using ubrn_cb::RustCallStatus;
-
-// One registered function: its symbol name, the arg/ret type descs, and whether
-// it carries a RustCallStatus. Captured by the JSI host function closure. The
-// arg descs carry the struct name for Reference(Struct) (vtable-pointer) args.
-struct FnInfo {
-  std::string name;
-  std::vector<ArgDesc> args;
-  uint8_t retTag;
-  // Core's slot width for retTag, resolved at registration (0 for void).
-  size_t retSize;
-  bool hasRcs;
-};
 
 // A jsi buffer that owns the std::string holding its bytes.
 //
@@ -128,53 +118,9 @@ buildModuleObject(jsi::Runtime &rt, UbrnJsiModule *handle,
                                        " args, got " + std::to_string(count));
           }
 
-          // Marshal args into contiguous backing storage. Scalars are written
-          // as native bytes; a RustBuffer arg is a JS Uint8Array that we copy
-          // into a Rust-owned buffer (via rustbuffer_from_bytes) whose repr(C)
-          // layout (size target-dependent) is then stored as the arg payload.
-          std::vector<std::vector<uint8_t>> backing(nDeclared);
-          std::vector<const void *> argPtrs(nDeclared);
-          std::vector<size_t> argSizes(nDeclared);
-          for (size_t i = 0; i < nDeclared; i++) {
-            uint8_t tag = info.args[i].tag;
-            size_t sz = info.args[i].size;
-            backing[i].resize(sz);
-            if (tag == UBRN_TY_RUSTBUFFER) {
-              UbrnRustBuffer rb = rustBufferForArg(rt, handle, args[i]);
-              memcpy(backing[i].data(), &rb, sizeof(rb));
-            } else if (tag == UBRN_TY_REFERENCE) {
-              // A vtable-pointer arg: the JS value is a plain object whose
-              // properties are the struct's methods. Build the C vtable and
-              // store the 8-byte pointer into the arg slot.
-              auto jsObj = args[i].asObject(rt);
-              const void *vtable = ubrn_cb::buildVTableStruct(
-                  rt, handle, *cbInfo, info.args[i].name, jsObj);
-              memcpy(backing[i].data(), &vtable, sizeof(vtable));
-            } else if (tag == UBRN_TY_CALLBACK) {
-              // A plain Callback-typed fn-ptr arg (e.g. the rust_future_poll_*
-              // continuation). Single-callback analogue of buildVTableStruct:
-              // grab the JS function, build a leaked CbUserData from the parsed
-              // CallbackShape, make a trampoline, and store the 8-byte fn ptr.
-              // Ports the FfiTypeDesc::Callback arm of napi call/mod.rs. The
-              // continuation fires CROSS-THREAD (Rust executor -> cb_dispatch
-              // -> invokeAsync), so the userdata is LEAKED for the process
-              // lifetime.
-              //
-              // trampolineForJsFn memoises per (callback name, JS function), so
-              // that leak is one per callback type rather than one per call.
-              // It has to be: rust_future_poll_* runs once per poll, and the
-              // continuation it is handed is a module-level const.
-              const std::string &cbName = info.args[i].name;
-              const void *fnPtr = ubrn_cb::trampolineForJsFn(
-                  rt, handle, *cbInfo, cbName, args[i],
-                  info.name + " callback arg '" + cbName + "'");
-              memcpy(backing[i].data(), &fnPtr, sizeof(fnPtr));
-            } else {
-              scalarToBytes(rt, tag, args[i], backing[i].data());
-            }
-            argPtrs[i] = backing[i].data();
-            argSizes[i] = sz;
-          }
+          // Marshal args into contiguous backing storage.
+          auto marshalled =
+              ubrn_call::marshalArgs(rt, handle, info, *cbInfo, args);
 
           RustCallStatus status{};
           void *statusPtr = info.hasRcs ? &status : nullptr;
@@ -190,50 +136,21 @@ buildModuleObject(jsi::Runtime &rt, UbrnJsiModule *handle,
                         info.name);
           }
 
-          int rc = ubrn_jsi_call(handle, info.name.c_str(), argPtrs.data(),
-                                 argSizes.data(), nDeclared, statusPtr, out,
-                                 retSize);
+          int rc = ubrn_jsi_call(
+              handle, info.name.c_str(), marshalled.ptrs.data(),
+              marshalled.sizes.data(), nDeclared, statusPtr, out, retSize);
           if (rc != 0) {
             throw jsi::JSError(
                 rt, "uniffi jsi player: ubrn_jsi_call failed, code " +
                         std::to_string(rc));
           }
 
-          // Write the RustCallStatus code back into the JS status object so the
-          // generated uniffiCheckCallStatus can see it. On error (code != 0)
-          // with a populated error buffer, copy the error bytes into a fresh JS
-          // Uint8Array set as `errorBuf` (the generated lifter decodes it into
-          // the right error type), then free the Rust-owned error buffer.
           if (info.hasRcs && count > nDeclared && args[nDeclared].isObject()) {
             auto statusObj = args[nDeclared].getObject(rt);
-            statusObj.setProperty(rt, "code", jsi::Value((double)status.code));
-            if (status.code != 0 && status.error_buf.data != nullptr &&
-                status.error_buf.len > 0) {
-              auto ctor = rt.global().getPropertyAsFunction(rt, "Uint8Array");
-              auto arr =
-                  ctor.callAsConstructor(rt, (double)status.error_buf.len)
-                      .asObject(rt);
-              auto ab =
-                  arr.getPropertyAsObject(rt, "buffer").getArrayBuffer(rt);
-              memcpy(ab.data(rt), status.error_buf.data, status.error_buf.len);
-              statusObj.setProperty(rt, "errorBuf", arr);
-              UbrnRustBuffer err{status.error_buf.capacity,
-                                 status.error_buf.len, status.error_buf.data};
-              ubrn_jsi_rustbuffer_free(handle, err);
-            }
+            ubrn_call::writeStatus(rt, handle, statusObj, status);
           }
 
-          // A RustBuffer return is the repr(C) UbrnRustBuffer (size target-
-          // dependent) written into `out`. Alias it as a Uint8Array whose
-          // backing memory is freed when the JS view is GC'd (see
-          // RustOwnedBuffer).
-          if (info.retTag == UBRN_TY_RUSTBUFFER) {
-            UbrnRustBuffer rb;
-            memcpy(&rb, out, sizeof(rb));
-            return rustBufferToUint8Array(rt, handle, rb);
-          }
-
-          return bytesToScalar(rt, info.retTag, out);
+          return ubrn_call::returnToJs(rt, handle, info.retTag, out);
         });
     mod.setProperty(rt, info.name.c_str(), hostFn);
   }
@@ -887,6 +804,103 @@ void installUniffiHostObject(
 }
 
 } // namespace
+
+namespace ubrn_call {
+
+MarshalledArgs marshalArgs(jsi::Runtime &rt, UbrnJsiModule *handle,
+                           const FnInfo &info,
+                           const ubrn_cb::ModuleCallbackInfo &cbInfo,
+                           const jsi::Value *args) {
+  size_t nDeclared = info.args.size();
+
+  // Marshal args into contiguous backing storage. Scalars are written as
+  // native bytes; a RustBuffer arg is a JS Uint8Array that we copy into a
+  // Rust-owned buffer (via rustbuffer_from_bytes) whose repr(C) layout (size
+  // target-dependent) is then stored as the arg payload.
+  MarshalledArgs m;
+  m.backing.resize(nDeclared);
+  m.ptrs.resize(nDeclared);
+  m.sizes.resize(nDeclared);
+  for (size_t i = 0; i < nDeclared; i++) {
+    uint8_t tag = info.args[i].tag;
+    size_t sz = info.args[i].size;
+    m.backing[i].resize(sz);
+    if (tag == UBRN_TY_RUSTBUFFER) {
+      UbrnRustBuffer rb = rustBufferForArg(rt, handle, args[i]);
+      memcpy(m.backing[i].data(), &rb, sizeof(rb));
+    } else if (tag == UBRN_TY_REFERENCE) {
+      // A vtable-pointer arg: the JS value is a plain object whose properties
+      // are the struct's methods. Build the C vtable and store the 8-byte
+      // pointer into the arg slot.
+      auto jsObj = args[i].asObject(rt);
+      const void *vtable = ubrn_cb::buildVTableStruct(rt, handle, cbInfo,
+                                                      info.args[i].name, jsObj);
+      memcpy(m.backing[i].data(), &vtable, sizeof(vtable));
+    } else if (tag == UBRN_TY_CALLBACK) {
+      // A plain Callback-typed fn-ptr arg (e.g. the rust_future_poll_*
+      // continuation). Single-callback analogue of buildVTableStruct: grab the
+      // JS function, build a leaked CbUserData from the parsed CallbackShape,
+      // make a trampoline, and store the 8-byte fn ptr. Ports the
+      // FfiTypeDesc::Callback arm of napi call/mod.rs. The continuation fires
+      // CROSS-THREAD (Rust executor -> cb_dispatch -> invokeAsync), so the
+      // userdata is LEAKED for the process lifetime.
+      //
+      // trampolineForJsFn memoises per (callback name, JS function), so that
+      // leak is one per callback type rather than one per call. It has to be:
+      // rust_future_poll_* runs once per poll, and the continuation it is
+      // handed is a module-level const.
+      const std::string &cbName = info.args[i].name;
+      const void *fnPtr = ubrn_cb::trampolineForJsFn(
+          rt, handle, cbInfo, cbName, args[i],
+          info.name + " callback arg '" + cbName + "'");
+      memcpy(m.backing[i].data(), &fnPtr, sizeof(fnPtr));
+    } else {
+      scalarToBytes(rt, tag, args[i], m.backing[i].data());
+    }
+    m.ptrs[i] = m.backing[i].data();
+    m.sizes[i] = sz;
+  }
+  return m;
+}
+
+void writeStatus(jsi::Runtime &rt, UbrnJsiModule *handle,
+                 jsi::Object &statusObj,
+                 const ubrn_cb::RustCallStatus &status) {
+  // Write the RustCallStatus code back into the JS status object so the
+  // generated uniffiCheckCallStatus can see it. On error (code != 0) with a
+  // populated error buffer, copy the error bytes into a fresh JS Uint8Array set
+  // as `errorBuf` (the generated lifter decodes it into the right error type),
+  // then free the Rust-owned error buffer.
+  statusObj.setProperty(rt, "code", jsi::Value((double)status.code));
+  if (status.code != 0 && status.error_buf.data != nullptr &&
+      status.error_buf.len > 0) {
+    auto ctor = rt.global().getPropertyAsFunction(rt, "Uint8Array");
+    auto arr =
+        ctor.callAsConstructor(rt, (double)status.error_buf.len).asObject(rt);
+    auto ab = arr.getPropertyAsObject(rt, "buffer").getArrayBuffer(rt);
+    memcpy(ab.data(rt), status.error_buf.data, status.error_buf.len);
+    statusObj.setProperty(rt, "errorBuf", arr);
+    UbrnRustBuffer err{status.error_buf.capacity, status.error_buf.len,
+                       status.error_buf.data};
+    ubrn_jsi_rustbuffer_free(handle, err);
+  }
+}
+
+jsi::Value returnToJs(jsi::Runtime &rt, UbrnJsiModule *handle, uint8_t retTag,
+                      const uint8_t *out) {
+  // A RustBuffer return is the repr(C) UbrnRustBuffer (size target-dependent)
+  // written into `out`. Alias it as a Uint8Array whose backing memory is freed
+  // when the JS view is GC'd (see RustOwnedBuffer).
+  if (retTag == UBRN_TY_RUSTBUFFER) {
+    UbrnRustBuffer rb;
+    memcpy(&rb, out, sizeof(rb));
+    return rustBufferToUint8Array(rt, handle, rb);
+  }
+
+  return bytesToScalar(rt, retTag, out);
+}
+
+} // namespace ubrn_call
 
 namespace ubrn::jsi_player {
 void install(jsi::Runtime &rt,
