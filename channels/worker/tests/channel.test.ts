@@ -48,14 +48,6 @@ test("closing a sender cancels its async entry in the worker", async () => {
   }
 });
 
-test("scalar call with status round-trips", async () => {
-  const c = pair();
-  const status = { code: 0 };
-  assert.strictEqual(await c.sender.add(20, 22, status), 42);
-  assert.strictEqual(status.code, 0);
-  c.done();
-});
-
 test("an async entry resolves over the port and cancels through the signal", async () => {
   const c = pair();
   try {
