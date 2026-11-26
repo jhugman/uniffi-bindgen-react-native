@@ -8,7 +8,7 @@
 //   cargo test -p uniffi-fixture-async-calls -- jsi2::test_async_timing
 //   cargo test -p uniffi-fixture-async-calls -- wasm2::test_async_timing
 
-import myModule, { alwaysReady } from "@/generated/futures";
+import myModule, { alwaysReady, wakeItself } from "@/generated/futures";
 import nativeModule from "@/generated/futures-ffi";
 import { asyncTest } from "@/asserts";
 import "@/polyfills";
@@ -32,6 +32,34 @@ myModule.initialize();
       const native = nativeModule() as any;
       if (typeof native.$uniffiTrampolineCount === "function") {
         t.assertEqual(native.$uniffiTrampolineCount(), 0);
+      }
+      t.end();
+    },
+  );
+
+  // Polling inline until the future stops waking itself would run all 50
+  // polls before another microtask, leaving the counter at about 1.
+  await asyncTest(
+    "a future that wakes itself lets other microtasks run between its polls",
+    async (t) => {
+      let done = false;
+      const p = wakeItself(50).finally(() => {
+        done = true;
+      });
+      // Bounded, so a call that needs the event loop fails here rather than
+      // spinning.
+      let ticks = 0;
+      while (!done && ticks < 10_000) {
+        ticks++;
+        await null;
+      }
+      t.assertTrue(done, "the call needed the event loop to settle");
+      t.assertEqual(await p, 50);
+      t.assertTrue(ticks >= 25, `only ${ticks} microtasks ran beside 50 polls`);
+      // Wasm2 has no such diagnostic.
+      const native = nativeModule() as any;
+      if (typeof native.$uniffiFuturesInFlight === "function") {
+        t.assertEqual(native.$uniffiFuturesInFlight(), 0);
       }
       t.end();
     },
