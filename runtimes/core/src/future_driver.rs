@@ -715,9 +715,12 @@ mod tests {
 
     #[test]
     fn a_wake_after_unload_is_dropped() {
-        let (m, host, _, _) = drive("uniffi_test_fn_future_from_thread", &[1, 50]);
+        // The waker is slow enough to fire only after `unload`, even under a
+        // loaded parallel run, and the sleep long enough that it has fired.
+        let (m, host, _, _) = drive("uniffi_test_fn_future_from_thread", &[1, 200]);
         m.unload().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(host.queued(), 1, "only unload's task; the wake queued none");
         host.run_all();
         assert_all_abandoned(host, 1);
         assert_eq!(m.futures_in_flight(), 0);
