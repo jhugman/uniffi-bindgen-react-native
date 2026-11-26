@@ -15,7 +15,8 @@
 // member alignment, because a stock React Native Android build compiles
 // armeabi-v7a and x86 alongside the 64-bit ABIs.
 //
-// The Rust side pins the same facts in `c_api.rs`'s `#[cfg(test)] mod tests`.
+// The Rust side pins the same facts in `c_api.rs`'s module-level `const _`
+// blocks.
 #include "ubrn_jsi.h"
 
 #include <cstddef>
@@ -124,7 +125,8 @@ static_assert(sizeof(UbrnStructSpec) == 3 * kPtr, "StructSpec size");
 
 // UbrnModuleSpec { *rustbuffer_alloc, *rustbuffer_free, *rustbuffer_from_bytes,
 //                  *functions, size_t n_functions, *callbacks, size_t
-//                  n_callbacks, *structs, size_t n_structs }.
+//                  n_callbacks, *structs, size_t n_structs, *async_functions,
+//                  size_t n_async_functions }.
 static_assert(offsetof(UbrnModuleSpec, rustbuffer_alloc) == 0,
               "ModuleSpec.rustbuffer_alloc @0");
 static_assert(offsetof(UbrnModuleSpec, rustbuffer_free) == kPtr,
@@ -143,4 +145,43 @@ static_assert(offsetof(UbrnModuleSpec, structs) == 7 * kPtr,
               "ModuleSpec.structs @7 pointers");
 static_assert(offsetof(UbrnModuleSpec, n_structs) == 8 * kPtr,
               "ModuleSpec.n_structs @8 pointers");
-static_assert(sizeof(UbrnModuleSpec) == 9 * kPtr, "ModuleSpec size");
+static_assert(offsetof(UbrnModuleSpec, async_functions) == 9 * kPtr,
+              "ModuleSpec.async_functions @9 pointers");
+static_assert(offsetof(UbrnModuleSpec, n_async_functions) == 10 * kPtr,
+              "ModuleSpec.n_async_functions @10 pointers");
+static_assert(sizeof(UbrnModuleSpec) == 11 * kPtr, "ModuleSpec size");
+
+// UbrnAsyncFunctionSpec { *start, *poll, *cancel, *complete, *free,
+//                         *ret_tag_name }.
+static_assert(offsetof(UbrnAsyncFunctionSpec, start) == 0,
+              "AsyncFunctionSpec.start @0");
+static_assert(offsetof(UbrnAsyncFunctionSpec, poll) == kPtr,
+              "AsyncFunctionSpec.poll @1 pointer");
+static_assert(offsetof(UbrnAsyncFunctionSpec, cancel) == 2 * kPtr,
+              "AsyncFunctionSpec.cancel @2 pointers");
+static_assert(offsetof(UbrnAsyncFunctionSpec, complete) == 3 * kPtr,
+              "AsyncFunctionSpec.complete @3 pointers");
+static_assert(offsetof(UbrnAsyncFunctionSpec, free) == 4 * kPtr,
+              "AsyncFunctionSpec.free @4 pointers");
+static_assert(offsetof(UbrnAsyncFunctionSpec, ret_tag_name) == 5 * kPtr,
+              "AsyncFunctionSpec.ret_tag_name @5 pointers");
+static_assert(sizeof(UbrnAsyncFunctionSpec) == 6 * kPtr,
+              "AsyncFunctionSpec size");
+
+// --- UbrnFutureHost must match c_api.rs's mirror -----------------------------
+// Core calls through these hooks, so a function pointer must be pointer-sized
+// for the offsets below to hold.
+static_assert(sizeof(UbrnFutureTaskFn) == kPtr, "FutureTaskFn is a pointer");
+static_assert(sizeof(UbrnFutureScheduleFn) == kPtr,
+              "FutureScheduleFn is a pointer");
+static_assert(sizeof(UbrnFutureCompleteFn) == kPtr,
+              "FutureCompleteFn is a pointer");
+
+// UbrnFutureHost { schedule, on_complete, *host_data }.
+static_assert(offsetof(UbrnFutureHost, schedule) == 0,
+              "FutureHost.schedule @0");
+static_assert(offsetof(UbrnFutureHost, on_complete) == kPtr,
+              "FutureHost.on_complete @1 pointer");
+static_assert(offsetof(UbrnFutureHost, host_data) == 2 * kPtr,
+              "FutureHost.host_data @2 pointers");
+static_assert(sizeof(UbrnFutureHost) == 3 * kPtr, "FutureHost size");

@@ -779,7 +779,9 @@ jsi::Value makeRegister(jsi::Runtime &rt, std::string libPath,
           }
         }
 
-        UbrnModuleSpec spec;
+        // Zero-initialised, so a field this code does not set reads as NULL
+        // or 0 rather than stack garbage.
+        UbrnModuleSpec spec{};
         spec.rustbuffer_alloc = allocS.c_str();
         spec.rustbuffer_free = freeS.c_str();
         spec.rustbuffer_from_bytes = fromS.c_str();

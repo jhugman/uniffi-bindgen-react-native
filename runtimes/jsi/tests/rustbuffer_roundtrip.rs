@@ -68,6 +68,8 @@ fn register_with_describe() -> *mut uniffi_runtime_jsi::UbrnJsiModule {
         n_callbacks: 0,
         structs: std::ptr::null(),
         n_structs: 0,
+        async_functions: std::ptr::null(),
+        n_async_functions: 0,
     };
     let mut err = [0i8; 256];
     let m = unsafe { ubrn_jsi_register(lib.as_ptr(), &spec, err.as_mut_ptr(), err.len()) };

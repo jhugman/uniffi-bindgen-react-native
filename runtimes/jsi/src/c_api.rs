@@ -12,8 +12,9 @@
 //! and a `RustCallStatus` out-parameter are supported. Callback and struct
 //! *definitions* are parsed into the `ModuleSpec` here; callback trampoline
 //! creation, vtable building, and fn-pointer invocation are exposed via
-//! `ubrn_jsi_make_trampoline` / `ubrn_jsi_make_vtable`. Async functions and
-//! async callbacks are supported via `ubrn_jsi_set_dispatch`. Distribution
+//! `ubrn_jsi_make_trampoline` / `ubrn_jsi_make_vtable`. Async functions are
+//! registered as `UbrnAsyncFunctionSpec`s and driven by core's poll loop through
+//! `ubrn_jsi_future_drive`, on a scheduler the shim supplies. Distribution
 //! packaging and gen_cpp cutover are out of scope for this runtime layer.
 
 use std::collections::HashMap;
@@ -24,9 +25,9 @@ use std::sync::Arc;
 
 use uniffi_runtime_core::slot;
 use uniffi_runtime_core::{
-    desc_from_name, slot_size_align_for_name, CallbackDef, DispatchFn, FfiTypeDesc, FunctionDef,
-    IsJsThreadFn, Module, ModuleSpec, OnJsThreadFn, RustBufferSymbols, StructDef, StructField,
-    VTableField,
+    desc_from_name, slot_size_align_for_name, AsyncFunctionDef, CallbackDef, DispatchFn,
+    FfiTypeDesc, FunctionDef, FutureCompleteFn, FutureHost, FutureScheduleFn, IsJsThreadFn, Module,
+    ModuleSpec, OnJsThreadFn, RustBufferSymbols, StructDef, StructField, VTableField,
 };
 
 /// Build a slice from a caller-supplied array pointer + length.
@@ -146,6 +147,19 @@ pub struct UbrnStructSpec {
     pub n_fields: usize,
 }
 
+/// One async function: its start export, already in the function table, and
+/// the four `rust_future` exports core adds to it.
+#[repr(C)]
+pub struct UbrnAsyncFunctionSpec {
+    pub start: *const c_char,
+    pub poll: *const c_char,
+    pub cancel: *const c_char,
+    pub complete: *const c_char,
+    pub free: *const c_char,
+    /// `complete`'s return tag, e.g. `"UInt32"`, `"RustBuffer"`, `"Void"`.
+    pub ret_tag_name: *const c_char,
+}
+
 #[repr(C)]
 pub struct UbrnModuleSpec {
     pub rustbuffer_alloc: *const c_char,
@@ -157,6 +171,23 @@ pub struct UbrnModuleSpec {
     pub n_callbacks: usize,
     pub structs: *const UbrnStructSpec,
     pub n_structs: usize,
+    /// Appended after `n_structs`; null is allowed when `n_async_functions` is 0.
+    pub async_functions: *const UbrnAsyncFunctionSpec,
+    pub n_async_functions: usize,
+}
+
+/// Mirror of `ubrn_jsi.h`'s `UbrnFutureHost`. The hooks are `Option`s because a
+/// NULL from C in a non-nullable `extern "C" fn` field is undefined behaviour;
+/// `Option<extern "C" fn>` shares the pointer's ABI, with NULL as `None`.
+/// [`ubrn_jsi_future_drive`] rejects a `None` before building core's
+/// [`FutureHost`]. The C typedef spells `status` as `const void*`, which has
+/// the same ABI as core's `*const RustCallStatusC`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UbrnFutureHost {
+    pub schedule: Option<FutureScheduleFn>,
+    pub on_complete: Option<FutureCompleteFn>,
+    pub host_data: *const c_void,
 }
 
 /// The abort callback core requires. The player shim has no engine-specific
@@ -227,10 +258,12 @@ unsafe fn write_err(buf: *mut c_char, len: usize, msg: &str) {
 /// (`rustbuffer_alloc`/`rustbuffer_free`/`rustbuffer_from_bytes`, each
 /// function's/callback's `name` and `ret_tag_name`, each `arg_tag_names` and
 /// `arg_type_names` element, each callback's `ret_type_name`, each struct's
-/// `name`, and each field's `field_name`/`type_tag_name`/`type_name`) must be
-/// null or point to a NUL-terminated C string valid for the call. `err_buf`
-/// must be null or point to at least `err_len` writable bytes. Called by the
-/// C++ shim.
+/// `name`, each field's `field_name`/`type_tag_name`/`type_name`, and each
+/// async function's six names) must be null or point to a NUL-terminated C
+/// string valid for the call. `async_functions`/`n_async_functions` has the
+/// declared length, like the other arrays, and may be null only when empty.
+/// `err_buf` must be null or point to at least `err_len` writable bytes.
+/// Called by the C++ shim.
 #[no_mangle]
 pub unsafe extern "C" fn ubrn_jsi_register(
     lib_path: *const c_char,
@@ -363,12 +396,50 @@ pub unsafe extern "C" fn ubrn_jsi_register(
             structs.insert(name, StructDef { fields });
         }
 
+        let mut async_functions = HashMap::new();
+        // SAFETY: per this function's contract, the arrays referenced by
+        // `spec` (here `async_functions`/`n_async_functions`) have the
+        // declared lengths.
+        let async_specs = unsafe { slice_or_empty(spec.async_functions, spec.n_async_functions) };
+        for a in async_specs {
+            // SAFETY: `a` comes from `async_specs`, itself validated above; per
+            // this function's contract, `a.start` is null or a NUL-terminated
+            // C string, satisfying cstr's contract.
+            let start = unsafe { cstr(a.start) }.ok_or("async function start missing")?;
+            let export = |name: *const c_char, what: &str| {
+                // SAFETY: called only with `a`'s own name fields, each of which
+                // is null or a NUL-terminated C string per this function's
+                // contract, satisfying cstr's contract.
+                unsafe { cstr(name) }
+                    .ok_or_else(|| format!("async function {start} {what} missing"))
+            };
+            let poll = export(a.poll, "poll")?;
+            let cancel = export(a.cancel, "cancel")?;
+            let complete = export(a.complete, "complete")?;
+            let free = export(a.free, "free")?;
+            let ret_tag = export(a.ret_tag_name, "return tag name")?;
+            let ret = desc_from_name(&ret_tag, None)
+                .map_err(|e| format!("async function {start} return: {e}"))?;
+            async_functions.insert(
+                start,
+                AsyncFunctionDef {
+                    poll,
+                    cancel,
+                    complete,
+                    free,
+                    ret,
+                },
+            );
+        }
+
+        // Core adds each async function's four exports to `functions`, and
+        // refuses, by name, a start that is not already there.
         let module_spec = ModuleSpec {
             rustbuffer_symbols,
             functions,
             callbacks,
             structs,
-            async_functions: HashMap::new(),
+            async_functions,
         };
 
         let module = Module::new(
@@ -1102,6 +1173,101 @@ pub unsafe extern "C" fn ubrn_jsi_callback_arg_layout(
     }
 }
 
+/// Run the poll loop for `rust_future`, already started by calling `start_fn`.
+///
+/// Returns the call id, never 0, from [`Module::drive_future`], which polls
+/// once and never calls `on_complete` before returning. Returns 0, with a
+/// message in `err_buf`, for a null module, `start_fn`, `host` or hook, or a
+/// `start_fn` with no async function spec. Nothing is scheduled then, and the
+/// future the shim started is left unpolled and unfreed.
+///
+/// # Safety
+/// `m` must be null or a valid pointer to a live `UbrnJsiModule` from
+/// [`ubrn_jsi_register`]. `start_fn` must be null or a NUL-terminated C
+/// string valid for the call. `host` must be null or point to a live
+/// `UbrnFutureHost`, which is copied; its non-null hooks must match the C
+/// typedefs and, with whatever `host_data` reaches, stay valid for the life of
+/// the process, as [`FutureHost`] requires. `err_buf` must be null or point to
+/// at least `err_len` writable bytes. Called by the C++ shim.
+#[no_mangle]
+pub unsafe extern "C" fn ubrn_jsi_future_drive(
+    m: *mut UbrnJsiModule,
+    start_fn: *const c_char,
+    rust_future: u64,
+    host: *const UbrnFutureHost,
+    call_data: *mut c_void,
+    err_buf: *mut c_char,
+    err_len: usize,
+) -> u64 {
+    let result = (|| -> Result<u64, String> {
+        // SAFETY: per this function's contract, `m` is null or a valid
+        // pointer to a live `UbrnJsiModule`.
+        let m = unsafe { m.as_ref() }.ok_or("module is null")?;
+        // Borrowed: `drive_future` copies the name into the call it builds.
+        //
+        // SAFETY: per this function's contract, `start_fn` is null or a
+        // NUL-terminated C string, satisfying borrowed_cstr's contract.
+        let start_fn = unsafe { borrowed_cstr(start_fn) }.ok_or("start_fn is null or not UTF-8")?;
+        // SAFETY: per this function's contract, `host` is null or points to a
+        // live `UbrnFutureHost`.
+        let host = *unsafe { host.as_ref() }.ok_or("host is null")?;
+        let schedule = host.schedule.ok_or("host.schedule is null")?;
+        let on_complete = host.on_complete.ok_or("host.on_complete is null")?;
+        let host = FutureHost {
+            schedule,
+            on_complete,
+            host_data: host.host_data,
+        };
+        m.module
+            .drive_future(start_fn, rust_future, host, call_data)
+            .map_err(|e| match e {
+                uniffi_runtime_core::Error::UnknownFunction(name) => {
+                    format!("{name} was not registered as an async function")
+                }
+                e => e.to_string(),
+            })
+    })();
+    match result {
+        Ok(id) => id,
+        Err(msg) => {
+            // SAFETY: per this function's contract, `err_buf` is null or
+            // points to at least `err_len` writable bytes, satisfying
+            // write_err's contract.
+            unsafe { write_err(err_buf, err_len, &msg) };
+            0
+        }
+    }
+}
+
+/// Cancel a call this module is driving; see [`Module::cancel_future`]. The
+/// loop runs on to `complete`, whose status reports the cancellation. A null
+/// module, or a call already reported, is a no-op.
+///
+/// # Safety
+/// `m` must be null or a valid pointer to a live `UbrnJsiModule` from
+/// [`ubrn_jsi_register`]. Called by the C++ shim, on the JS thread.
+#[no_mangle]
+pub unsafe extern "C" fn ubrn_jsi_future_cancel(m: *mut UbrnJsiModule, call_id: u64) {
+    // SAFETY: per this function's contract, `m` must be a valid module from
+    // `ubrn_jsi_register`, or null (handled by `as_ref` returning `None`).
+    if let Some(m) = unsafe { m.as_ref() } {
+        m.module.cancel_future(call_id);
+    }
+}
+
+/// Calls driven and not yet settled, by a report or by disarm; 0 for a null
+/// module. Mirrors [`Module::futures_in_flight`].
+///
+/// # Safety
+/// `m` must be null or a valid pointer to a live `UbrnJsiModule` from
+/// [`ubrn_jsi_register`].
+#[no_mangle]
+pub unsafe extern "C" fn ubrn_jsi_futures_in_flight(m: *mut UbrnJsiModule) -> u64 {
+    // SAFETY: per this function's contract, `m` must be a valid module from
+    // `ubrn_jsi_register`, or null (handled by `as_ref` returning `None`).
+    unsafe { m.as_ref() }.map_or(0, |m| m.module.futures_in_flight())
+}
+
 // --- ABI drift guard ---------------------------------------------------------
 //
 // Both blocks below sit at module scope, outside `cfg(test)`, so they
@@ -1289,7 +1455,82 @@ const _: () = {
         offset_of!(UbrnModuleSpec, n_structs) == 8 * PTR,
         "ModuleSpec.n_structs"
     );
-    assert!(size_of::<UbrnModuleSpec>() == 9 * PTR, "ModuleSpec size");
+    assert!(
+        offset_of!(UbrnModuleSpec, async_functions) == 9 * PTR,
+        "ModuleSpec.async_functions"
+    );
+    assert!(
+        offset_of!(UbrnModuleSpec, n_async_functions) == 10 * PTR,
+        "ModuleSpec.n_async_functions"
+    );
+    assert!(size_of::<UbrnModuleSpec>() == 11 * PTR, "ModuleSpec size");
+
+    assert!(
+        offset_of!(UbrnAsyncFunctionSpec, start) == 0,
+        "AsyncFunctionSpec.start"
+    );
+    assert!(
+        offset_of!(UbrnAsyncFunctionSpec, poll) == PTR,
+        "AsyncFunctionSpec.poll"
+    );
+    assert!(
+        offset_of!(UbrnAsyncFunctionSpec, cancel) == 2 * PTR,
+        "AsyncFunctionSpec.cancel"
+    );
+    assert!(
+        offset_of!(UbrnAsyncFunctionSpec, complete) == 3 * PTR,
+        "AsyncFunctionSpec.complete"
+    );
+    assert!(
+        offset_of!(UbrnAsyncFunctionSpec, free) == 4 * PTR,
+        "AsyncFunctionSpec.free"
+    );
+    assert!(
+        offset_of!(UbrnAsyncFunctionSpec, ret_tag_name) == 5 * PTR,
+        "AsyncFunctionSpec.ret_tag_name"
+    );
+    assert!(
+        size_of::<UbrnAsyncFunctionSpec>() == 6 * PTR,
+        "AsyncFunctionSpec size"
+    );
+
+    // The host's hooks are counted in pointers too, so a function pointer
+    // must be pointer-sized.
+    assert!(
+        size_of::<Option<uniffi_runtime_core::FutureTaskFn>>() == PTR,
+        "FutureTaskFn is pointer-sized"
+    );
+    assert!(
+        size_of::<Option<FutureScheduleFn>>() == PTR,
+        "FutureScheduleFn is pointer-sized"
+    );
+    assert!(
+        size_of::<Option<FutureCompleteFn>>() == PTR,
+        "FutureCompleteFn is pointer-sized"
+    );
+    assert!(
+        offset_of!(UbrnFutureHost, schedule) == 0,
+        "FutureHost.schedule"
+    );
+    assert!(
+        offset_of!(UbrnFutureHost, on_complete) == PTR,
+        "FutureHost.on_complete"
+    );
+    assert!(
+        offset_of!(UbrnFutureHost, host_data) == 2 * PTR,
+        "FutureHost.host_data"
+    );
+    assert!(size_of::<UbrnFutureHost>() == 3 * PTR, "FutureHost size");
+
+    // `ubrn_jsi.h` spells the outcomes as literals.
+    assert!(
+        uniffi_runtime_core::FUTURE_COMPLETED == 0,
+        "UBRN_FUTURE_COMPLETED"
+    );
+    assert!(
+        uniffi_runtime_core::FUTURE_ABANDONED == 1,
+        "UBRN_FUTURE_ABANDONED"
+    );
 };
 
 #[cfg(test)]
