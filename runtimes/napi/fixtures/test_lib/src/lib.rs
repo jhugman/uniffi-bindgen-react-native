@@ -384,6 +384,8 @@ struct FutureState {
     cancelled: bool,
     continuation: Option<(RustFutureContinuation, u64)>,
     waker: Option<Waker>,
+    /// Polls left that wake the future from inside `poll` before it reads as ready.
+    self_wakes: u32,
 }
 
 struct TestFuture {
@@ -415,14 +417,19 @@ static WAKE_LOCK: Mutex<()> = Mutex::new(());
 static WAKER_ENTERED: AtomicBool = AtomicBool::new(false);
 
 fn start_future(outcome: Option<Outcome>, waker: Option<Waker>) -> u64 {
+    start_future_with(FutureState {
+        outcome,
+        cancelled: false,
+        continuation: None,
+        waker,
+        self_wakes: 0,
+    })
+}
+
+fn start_future_with(state: FutureState) -> u64 {
     let handle = NEXT_FUTURE.fetch_add(1, Ordering::Relaxed);
     let future = Arc::new(TestFuture {
-        state: Mutex::new(FutureState {
-            outcome,
-            cancelled: false,
-            continuation: None,
-            waker,
-        }),
+        state: Mutex::new(state),
     });
     FUTURES.lock().unwrap().insert(handle, future);
     handle
@@ -511,6 +518,18 @@ pub extern "C" fn uniffi_test_fn_future_wake_under_lock() -> u64 {
     start_future(None, Some(Waker::UnderLock))
 }
 
+/// Wakes itself from inside each of its first `times` polls, then is ready with `times`.
+#[no_mangle]
+pub extern "C" fn uniffi_test_fn_future_yield(times: u32) -> u64 {
+    start_future_with(FutureState {
+        outcome: Some(Outcome::U32(times)),
+        cancelled: false,
+        continuation: None,
+        waker: None,
+        self_wakes: times,
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn uniffi_test_rust_future_poll(handle: u64, cb: RustFutureContinuation, data: u64) {
     // An unknown handle reads as ready, so the caller's `complete` reports it.
@@ -518,9 +537,14 @@ pub extern "C" fn uniffi_test_rust_future_poll(handle: u64, cb: RustFutureContin
         return cb(data, POLL_READY);
     };
     let mut state = future.state.lock().unwrap();
-    if state.cancelled || state.outcome.is_some() {
+    if state.cancelled || (state.self_wakes == 0 && state.outcome.is_some()) {
         drop(state);
         return cb(data, POLL_READY);
+    }
+    if state.self_wakes > 0 {
+        state.self_wakes -= 1;
+        drop(state);
+        return cb(data, POLL_MAYBE_READY);
     }
     state.continuation = Some((cb, data));
     let waker = state.waker.take();
@@ -586,6 +610,14 @@ pub extern "C" fn uniffi_test_rust_future_free(handle: u64) {
 pub extern "C" fn uniffi_test_live_future_count(status: &mut RustCallStatus) -> i32 {
     status.code = 0;
     FUTURES.lock().unwrap().len() as i32
+}
+
+/// 1 while `handle` is started and not freed. Tests sharing this library assert on their
+/// own future with this, since the live count includes everyone else's.
+#[no_mangle]
+pub extern "C" fn uniffi_test_future_is_live(handle: u64, status: &mut RustCallStatus) -> i8 {
+    status.code = 0;
+    FUTURES.lock().unwrap().contains_key(&handle) as i8
 }
 
 /// 1 once the under-lock waker holds `WAKE_LOCK`.

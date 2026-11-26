@@ -199,6 +199,9 @@ pub struct Module {
     /// Reuse is the only thing bounding it, which is what makes it worth
     /// exposing — see [`Module::trampolines_built`].
     pub(crate) trampolines_built: AtomicU64,
+    /// Calls `drive_future` has taken and not yet settled. Per module, while
+    /// the table of calls is process-wide, so a module's count is its own.
+    pub(crate) futures_in_flight: AtomicU64,
 }
 
 // SAFETY: interior mutability is via atomics in UnloadState and via Mutex (library,
@@ -294,6 +297,7 @@ impl Module {
             lifecycle: crate::lifecycle::UnloadState::new(),
             trampolines: Mutex::new(HashMap::new()),
             trampolines_built: AtomicU64::new(0),
+            futures_in_flight: AtomicU64::new(0),
         }))
     }
 }
@@ -398,6 +402,7 @@ pub fn slot_size_align_for_name(tag_name: &str) -> Option<(usize, usize)> {
 // Call methods (prepare_call, call, rustbuffer_*, call_callback_ptr) live in call.rs.
 // Callback methods (make_callback_trampoline, build_vtable) live in callback.rs.
 // Lifecycle methods (is_unloading, unload, unload_force) live in lifecycle.rs.
+// Future methods (drive_future, cancel_future) live in future_driver.rs.
 
 // ---------------------------------------------------------------------------
 // Internal helpers
