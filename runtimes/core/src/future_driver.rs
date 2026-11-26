@@ -345,11 +345,14 @@ impl Module {
     ///
     /// `on_complete` is called exactly once per call, on the host's thread,
     /// from inside a task, with `call_data`, unless [`Module::disarm`] settles
-    /// the call first, after which it is never called. On [`FUTURE_COMPLETED`], `status`
-    /// points at the `complete` export's status, and `ret`/`ret_len` are its
-    /// return bytes, [`return_size`] of the definition's `ret`. From then on
-    /// the bridge owns any `RustBuffer` in `ret` and the status's error
-    /// buffer. On [`FUTURE_ABANDONED`], `status` and `ret` are null and
+    /// the call first, after which it is never called. That covers only calls
+    /// in flight when `disarm` runs: a call driven after it is still reported,
+    /// as [`FUTURE_ABANDONED`] from a task, so a host whose runtime is gone
+    /// must check for that in `on_complete` itself. On [`FUTURE_COMPLETED`],
+    /// `status` points at the `complete` export's status, and `ret`/`ret_len`
+    /// are its return bytes, [`return_size`] of the definition's `ret`. From
+    /// then on the bridge owns any `RustBuffer` in `ret` and the status's
+    /// error buffer. On [`FUTURE_ABANDONED`], `status` and `ret` are null and
     /// `ret_len` is 0.
     pub fn drive_future(
         self: &Arc<Self>,
