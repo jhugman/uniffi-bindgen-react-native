@@ -14,6 +14,7 @@ add_library(ubrn_jsi_player SHARED
   ../cpp/shim.cpp
   ../cpp/callbacks.cpp
   ../cpp/finalization.cpp
+  ../cpp/futures.cpp
   ../cpp/abi_assert.cpp
   cpp-adapter.cpp
 )

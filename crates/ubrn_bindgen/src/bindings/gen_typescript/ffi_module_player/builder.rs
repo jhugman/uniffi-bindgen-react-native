@@ -552,7 +552,7 @@ mod tests {
     }
 
     /// The template test renders a hand-built module, so only this runs the
-    /// builder decisions `low_level_async_polling` makes for napi.
+    /// builder decisions `low_level_async_polling` makes for napi and jsi2.
     #[test]
     fn a_napi_table_names_the_future_family_only_in_the_async_field() {
         let table = table_for(crate::AbiFlavor::Napi);
@@ -589,22 +589,46 @@ mod tests {
     }
 
     #[test]
-    fn a_jsi2_table_lists_the_future_family_and_the_continuation() {
+    fn a_jsi2_table_names_the_future_family_only_in_the_async_field() {
         let table = table_for(crate::AbiFlavor::Jsi2);
 
         let functions: Vec<_> = table.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(functions, ["uniffi_x_fn_func_sleep"]);
+        let entry = table.functions[0]
+            .async_entry
+            .as_ref()
+            .expect("the start export names its future family");
         assert_eq!(
-            functions,
+            [&entry.poll, &entry.cancel, &entry.complete, &entry.free],
             [
-                "uniffi_x_fn_func_sleep",
                 "ffi_x_rust_future_poll_u32",
-                "ffi_x_rust_future_complete_u32",
                 "ffi_x_rust_future_cancel_u32",
+                "ffi_x_rust_future_complete_u32",
                 "ffi_x_rust_future_free_u32",
             ]
         );
-        assert!(table.functions.iter().all(|f| f.async_entry.is_none()));
+        assert_eq!(entry.ret, "FfiType.UInt32");
+
         let callbacks: Vec<_> = table.callbacks.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(callbacks, [RUST_FUTURE_CONTINUATION]);
+        assert!(
+            callbacks.is_empty(),
+            "the player supplies the continuation: {callbacks:?}"
+        );
+
+        // Jsi2 also types the native string helpers, which are not async.
+        let typed: Vec<_> = table
+            .typed_functions
+            .iter()
+            .filter(|f| {
+                !f.name
+                    .starts_with("ubrn_uniffi_internal_fn_func_ffi__string")
+            })
+            .filter(|f| {
+                !f.name
+                    .starts_with("ubrn_uniffi_internal_fn_func_ffi__read_string")
+            })
+            .map(|f| (f.name.as_str(), f.returns_promise))
+            .collect();
+        assert_eq!(typed, [("uniffi_x_fn_func_sleep", true)]);
     }
 }

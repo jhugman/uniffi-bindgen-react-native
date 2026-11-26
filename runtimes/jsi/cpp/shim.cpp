@@ -19,6 +19,7 @@
 #include "call.h"
 #include "callbacks.h" // Rust -> JS callback machinery (vtable building, the three fns)
 #include "finalization.h"    // createFinalizationRegistry, for objects JS drops
+#include "futures.h"         // the async entry and core's future host
 #include "ubrn_jsi.h"        // from runtimes/jsi/include
 #include "ubrn_jsi_player.h" // the host-facing install() and its Resolver
 #include "value_conv.h" // ArgDesc / scalarToBytes / bytesToScalar / arrayBytes
@@ -101,6 +102,21 @@ buildModuleObject(jsi::Runtime &rt, UbrnJsiModule *handle,
   jsi::Object mod(rt);
   for (const auto &fn : *fns) {
     FnInfo info = fn; // copy into the closure
+    if (info.isAsync) {
+      // `(...args, status, signal?) => Promise`: core runs the poll loop, so
+      // the generated code never sees the future.
+      auto entry = jsi::Function::createFromHostFunction(
+          rt, jsi::PropNameID::forUtf8(rt, info.name),
+          (unsigned)info.args.size() + 2,
+          [handle, info, cbInfo, root](jsi::Runtime &rt, const jsi::Value &,
+                                       const jsi::Value *args,
+                                       size_t count) -> jsi::Value {
+            return ubrn_futures::callAsyncEntry(
+                rt, handle, info, *cbInfo, cbInfo->futureHost, args, count);
+          });
+      mod.setProperty(rt, info.name.c_str(), entry);
+      continue;
+    }
     auto hostFn = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forUtf8(rt, info.name),
         (unsigned)info.args.size() + (info.hasRcs ? 1 : 0),
@@ -200,6 +216,20 @@ buildModuleObject(jsi::Runtime &rt, UbrnJsiModule *handle,
                                const jsi::Value *, size_t) -> jsi::Value {
                         return jsi::Value((double)cbInfo->trampolinesBuilt);
                       }));
+
+  // $uniffiFuturesInFlight() -> calls core is driving for this module and has
+  // not yet settled.
+  //
+  // Diagnostic only, like $uniffiTrampolineCount. Core's poll loop keeps no JS
+  // state, so this is the only way to see a call left in flight.
+  mod.setProperty(
+      rt, "$uniffiFuturesInFlight",
+      jsi::Function::createFromHostFunction(
+          rt, jsi::PropNameID::forUtf8(rt, "$uniffiFuturesInFlight"), 0,
+          [handle](jsi::Runtime &, const jsi::Value &, const jsi::Value *,
+                   size_t) -> jsi::Value {
+            return jsi::Value((double)ubrn_jsi_futures_in_flight(handle));
+          }));
 
   // rustbuffer_free(view) — the RustOwnedBuffer destructor frees the underlying
   // allocation on GC, so this is a no-op. Codegen calls it eagerly in a
@@ -470,6 +500,7 @@ jsi::Value makeRegister(jsi::Runtime &rt, std::string libPath,
         std::deque<std::string>
             strPool; // stable backing for all tag- and type-name strings
         std::vector<UbrnFunctionSpec> specs;
+        std::vector<UbrnAsyncFunctionSpec> asyncSpecs;
         nameStore.reserve(nFns);
         tagNameStore.reserve(nFns);
         argNameStore.reserve(nFns);
@@ -558,6 +589,27 @@ jsi::Value makeRegister(jsi::Runtime &rt, std::string libPath,
           if (info.retTag == UBRN_TY_UNSUPPORTED)
             supported = false;
           info.hasRcs = f.getProperty(rt, "hasRustCallStatus").getBool();
+          // An async function names the future exports core finishes it with.
+          // Absent or null means not async.
+          auto asyncDef = f.getProperty(rt, "async");
+          std::string asyncPoll, asyncCancel, asyncComplete, asyncFree;
+          ArgDesc asyncRet;
+          if (asyncDef.isObject()) {
+            auto a = asyncDef.getObject(rt);
+            asyncPoll = a.getProperty(rt, "poll").asString(rt).utf8(rt);
+            asyncCancel = a.getProperty(rt, "cancel").asString(rt).utf8(rt);
+            asyncComplete = a.getProperty(rt, "complete").asString(rt).utf8(rt);
+            asyncFree = a.getProperty(rt, "free").asString(rt).utf8(rt);
+            asyncRet =
+                argDescFromDefObject(rt, a.getProperty(rt, "ret").asObject(rt));
+            info.isAsync = true;
+            info.asyncRetTag = asyncRet.tag;
+            // The completed value goes through returnToJs as a sync return
+            // does, so it needs the same return width.
+            if (asyncRet.tag == UBRN_TY_UNSUPPORTED ||
+                !ubrn_jsi_return_size(asyncRet.tagName.c_str(), nullptr))
+              supported = false;
+          }
           // Skip functions carrying a genuinely-unsupported arg/ret tag: a
           // Reference/MutReference to a non-Struct inner type, or any
           // unrecognized tag (see value_conv.h's argDescFromDefObject). Plain
@@ -576,6 +628,19 @@ jsi::Value makeRegister(jsi::Runtime &rt, std::string libPath,
           s.ret_tag_name = intern(retDesc.tagName);
           s.has_rust_call_status = info.hasRcs ? 1 : 0;
           specs.push_back(s);
+
+          // Only for a function kept above: core rejects the whole
+          // registration for an async spec whose start function is missing.
+          if (info.isAsync) {
+            UbrnAsyncFunctionSpec as{};
+            as.start = s.name;
+            as.poll = intern(asyncPoll);
+            as.cancel = intern(asyncCancel);
+            as.complete = intern(asyncComplete);
+            as.free = intern(asyncFree);
+            as.ret_tag_name = intern(asyncRet.tagName);
+            asyncSpecs.push_back(as);
+          }
         }
 
         // --- Parse callbacks: name -> { args, ret, hasRustCallStatus,
@@ -708,6 +773,8 @@ jsi::Value makeRegister(jsi::Runtime &rt, std::string libPath,
         spec.n_callbacks = cbSpecs.size();
         spec.structs = structSpecs.empty() ? nullptr : structSpecs.data();
         spec.n_structs = structSpecs.size();
+        spec.async_functions = asyncSpecs.empty() ? nullptr : asyncSpecs.data();
+        spec.n_async_functions = asyncSpecs.size();
 
         char err[512] = {0};
         UbrnJsiModule *handle =
@@ -724,6 +791,12 @@ jsi::Value makeRegister(jsi::Runtime &rt, std::string libPath,
         cbInfo->module = handle;
         cbInfo->bindRuntime(root->callInvoker(), root->jsThreadId());
         root->addModule(cbInfo);
+        // After addModule, because making the host can throw, and a module
+        // core accepted must already have the root that disarms it. After
+        // bindRuntime, because the host copies the invoker and thread id.
+        if (!asyncSpecs.empty()) {
+          cbInfo->futureHost = ubrn_futures::createFutureHost(rt, *cbInfo);
+        }
 
         // Now that core knows every callback, cache each shape (with core's
         // slot offsets) for vtable building / callback invocation.
@@ -838,7 +911,8 @@ MarshalledArgs marshalArgs(jsi::Runtime &rt, UbrnJsiModule *handle,
       memcpy(m.backing[i].data(), &vtable, sizeof(vtable));
     } else if (tag == UBRN_TY_CALLBACK) {
       // A plain Callback-typed fn-ptr arg (e.g. the rust_future_poll_*
-      // continuation). Single-callback analogue of buildVTableStruct: grab the
+      // continuation, which bindings that drive the poll loop themselves still
+      // pass). Single-callback analogue of buildVTableStruct: grab the
       // JS function, build a leaked CbUserData from the parsed CallbackShape,
       // make a trampoline, and store the 8-byte fn ptr. Ports the
       // FfiTypeDesc::Callback arm of napi call/mod.rs. The continuation fires
