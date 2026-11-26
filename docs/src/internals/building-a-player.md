@@ -30,7 +30,12 @@ napi's runner, in `crates/ubrn_fixture_testing/src/napi.rs`, is the worked examp
 `run_conformance` does the same, with three changes:
 
 ```rust
-fn run_rung(crate_name: &str, test_script: &str, filter: Option<&str>) -> Result<(), String> {
+fn run_rung(
+    crate_name: &str,
+    test_script: &str,
+    _target_tmpdir: &str,
+    filter: Option<&str>,
+) -> Result<(), String> {
     let _lock = crate::lock_fixture();
     let (fixture_dir, ts_dir) = build_and_generate(crate_name);
     conformance::write_host_module(&ts_dir, &napi_host(filter));
@@ -46,7 +51,7 @@ fn run_rung(crate_name: &str, test_script: &str, filter: Option<&str>) -> Result
 - **It passes `--expose-gc`**, so the leak check can force a collection. Under the Hermes test-runner the runner uses `__hermesGc` instead.
 - **It checks the summary.** `run_rung_script` runs `tsx` under a wall clock, and fails a run that exits non-zero, does not print exactly one summary line, or prints one that counts a failure.
 
-`run_conformance` reads the filter with `conformance::run_filtered`. A second entry, `try_run_conformance`, runs unfiltered and returns the failure rather than panicking, for the selftest.
+The module does not write `run_conformance` itself. `conformance_entry_points!` defines it, and `try_run_conformance`, from a `run_rung(crate_name, test_script, target_tmpdir, filter)` in scope. `run_conformance` reads the filter with `conformance::run_filtered`; `try_run_conformance` runs unfiltered and returns the failure rather than panicking, for the selftest.
 
 A runner that does not use `tsx` calls `conformance::run_captured` and `conformance::check_conformance_run` itself, as jsi2's does. The wall clock is `UBRN_CONFORMANCE_TIMEOUT_SECS`, 300 seconds by default; when it runs out, the harness kills the process group and names the last case that started.
 
@@ -67,11 +72,12 @@ Every rung script imports `host` from `@/generated/conformance-host`. It is a `C
 | Field | What it is |
 | ----- | ---------- |
 | `flavour` | The flavour's name, as in `todo.ts` and the summary |
-| `profile` | `"sync"` for a player called directly |
+| `profile` | `"sync"` for a player called directly, `"async"` for a channel |
 | `capabilities` | What the player can do; see [Capabilities](#capabilities) |
 | `filter` | The case-id prefixes to run, or `undefined` for all |
 | `open()` | The registered player |
 | `fresh()` | Optional: a new instance, for cases marked `isolate` |
+| `close()` | Optional: ends what `open()` and `fresh()` started. The runner calls it once, after the last case |
 | `log(line)` | Writes one line, synchronously |
 
 napi's is short:
@@ -102,10 +108,10 @@ A host for Hermes compiles at ES5, with no `node:` imports, as the runner and th
 
 A player declares two capabilities, or neither:
 
-| Capability | Meaning | napi | wasm2 | jsi2 |
-| ---------- | ------- | ---- | ----- | ---- |
-| `threads` | Rust can call back into JavaScript from another thread | yes | no | yes |
-| `unwind` | A Rust panic unwinds, so the call reports status 2 and the player stays usable | yes | no | yes |
+| Capability | Meaning | napi | wasm2 | jsi2 | channel to wasm2 | channel to napi |
+| ---------- | ------- | ---- | ----- | ---- | ---------------- | --------------- |
+| `threads` | Rust can call back into JavaScript from another thread | yes | no | yes | no | yes |
+| `unwind` | A Rust panic unwinds, so the call reports status 2 and the player stays usable | yes | no | yes | no | yes |
 
 A case lists what it `needs`. When the host lacks one, the case does not run and the output says it is not applicable. Some cases branch instead: `r03.panic` expects status 2 with `unwind` and a thrown `RuntimeError` without it.
 
@@ -169,7 +175,7 @@ Lines before the summary start with one of these prefixes. A `start:` line goes 
 | `todo:` | The case failed with the text its `todo.ts` entry expects. The reason follows the failure. |
 | `todo passed:` | The case passed, but has a `todo.ts` entry. Remove the entry. |
 | `not applicable:` | The case's profile or capabilities do not match the host. |
-| `problem:` | The run itself is wrong: a filter that matched nothing, no case ran, `no passing case called <export>`, `rung <n> owns no exports`, a todo entry that names no case, or, in rung 1, `no rung owns <export>`. |
+| `problem:` | The run itself is wrong: a filter that matched nothing, no case ran, `no passing case called <export>`, `rung <n> owns no exports`, a todo entry that names no case, or, in rung 1, `no rung owns <export>`. Also `close failed: <detail>`, `close timed out after <n> ms`, and `unexpected error: timed out after <n> ms opening the player`. |
 | `coverage: not checked (<t> todo, <a> not applicable)` | An unfiltered run with a todo or not-applicable case, so coverage was skipped. |
 
 The summary counts each case once: `passed`, `failed` (including `todo passed`), `todo` and `not applicable`. The rung fails if `failed` is non-zero or there is a problem.
@@ -181,7 +187,31 @@ The harness adds its own failures:
 - `exited with <status>; <summary>`: the rung failed, and this is its summary.
 - `exited with <status>, but <summary>`: the script exited cleanly although its summary counts a failure, so the host lost the runner's failure.
 
-A single case also has its own timeout, 10 seconds, after which it fails with `timed out after 10000 ms`.
+A single case also has its own timeout, 10 seconds, after which it fails with `timed out after 10000 ms`. The same limit applies around the steps outside the case body, so a case's details may read `timed out after <n> ms reading <counter>`, the leak check's counter read, or, for an isolated case, `timed out after <n> ms opening the player`. A channel host also writes `worker failed: <why>` to stderr when its Worker errors or exits before `close()`; the calls that follow then fail at once, not after the timeout.
+
+## Reaching the suite from a channel
+
+A channel is a sender, which a caller uses as if it were the player, and a receiver, which runs a real player at the other end of a port. Its host has the `async` profile. `crates/ubrn_fixture_testing/src/async_wasm.rs` writes both channel hosts through `channel_host(flavour, capabilities, fresh, filter)`; `async_napi.rs` is the second caller.
+
+There are two ways to add one.
+
+**A new transport under `@ubjs/worker`.** The sender and receiver stay. Write a host module whose `open()` connects a sender to a receiver over your transport, as `channel_host` does over a `MessageChannel`. It starts a Worker, calls `createSender` with `PLAYER_DEFINITIONS` over the near port, and waits for one contract-version call before it returns, so the Worker's start-up is not charged to the first case.
+
+**A new sender or receiver altogether.** The host's `open()` returns your sender. The receiver end must run a real player, such as napi's or wasm2's, so the rungs test the channel against the contract and not against a stub.
+
+Either way, `open()` never runs the generated `initialize()`.
+
+Three things follow from running a Worker per `open()`:
+
+- **`close()` ends every Worker.** A live Worker keeps node running after the summary, and the run would hang. The runner calls `close()` once, in a `finally`, under the case timeout, and reports `close failed:` or `close timed out after` as a problem.
+- **A dead Worker closes its sender.** A node `MessagePort` emits `close` when its far end goes, but `@ubjs/worker` listens only for a `closed` thenable, which node ports lack, so without this every call to a dead Worker waits out its timeout. `channel_host` listens for the Worker's `error` and unexpected `exit`, writes `worker failed:` to stderr and closes the sender. A Worker that crashes at any point, even after its case's last reply, fails the run at `host.close()`, with `close failed: a Worker crashed`.
+- **`fresh` is optional.** `async-wasm` gives an isolated case a Worker of its own. `async-napi` does not: it declares `unwind`, so no case needs one, and a second Worker would register the table again on the same native library.
+
+The leak check differs on a channel:
+
+- **The async canary leaks in Rust.** A returned view on a channel is a copy that JavaScript owns, and the receiver has already freed Rust's buffer, so the caller cannot leak one. `r02.leak-canary` calls `harness_leak`, which keeps bytes in Rust for good.
+- **There is no trampoline count.** A sender does not expose `$uniffiTrampolineCount()`, so the check reads the crate's live allocation count alone.
+- **Some rung 2 cases never cross the port.** On a sender, `rustbuffer_alloc` returns a plain `Uint8Array` and `rustbuffer_free` does nothing, so `r02.alloc-then-free` and `r02.alloc-zero` test only that. Cases that pass a buffer to Rust do cross it.
 
 ## Finishing on the fixtures
 
