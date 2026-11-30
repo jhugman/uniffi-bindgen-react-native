@@ -54,6 +54,16 @@ export interface CaseContext {
     ...args: unknown[]
   ): Promise<{ value: T; status: CallStatus }>;
   callNoStatus<T = unknown>(name: string, ...args: unknown[]): Promise<T>;
+  /**
+   * Synchronous `callStatus`, for a callback that calls back into Rust and
+   * must return before any promise could settle. Sync profile only.
+   */
+  callSync<T = unknown>(
+    name: string,
+    ...args: unknown[]
+  ): { value: T; status: CallStatus };
+  /** Calls `initFn(vtable)` the first time per player and init function. */
+  registerOnce(initFn: string, vtable: object): Promise<void>;
   alloc: (n: number) => Uint8Array;
   free: (view: Uint8Array) => void;
   rejects(
@@ -99,7 +109,10 @@ export interface RungReport {
   results: CaseResult[];
   problems: string[];
   failed: boolean;
-  /** False for a filtered run, or one with a todo or not-applicable case. */
+  /**
+   * False for a filtered run, one with a todo or not-applicable case, or one
+   * that selected no cases.
+   */
   coverageChecked: boolean;
 }
 
@@ -116,7 +129,10 @@ export function ownerRung(fnName: string): number | undefined {
   ) {
     return 1;
   }
-  const m = /_fn_(?:func|method|constructor|clone|free)_r(\d\d)/i.exec(fnName);
+  const m =
+    /_fn_(?:func|method|constructor|clone|free|init_callback_vtable)_r(\d\d)/i.exec(
+      fnName,
+    );
   return m ? parseInt(m[1], 10) : undefined;
 }
 
@@ -208,15 +224,16 @@ async function race<T>(
 }
 
 // Every call to the player goes through here. `called` records the names a
-// case reached, which count for coverage only if the case passes.
-async function invoke(
+// case reached, which count for coverage only if the case passes. It is
+// synchronous because `callSync` needs a result before any promise settles.
+function invokeSync(
   player: RegisteredPlayer,
   profile: Profile,
   name: string,
   args: unknown[],
   status: CallStatus | undefined,
   called?: Record<string, true>,
-): Promise<any> {
+): any {
   const fn = player[name];
   if (typeof fn !== "function") {
     throw new Error(`player has no function ${name}`);
@@ -229,8 +246,26 @@ async function invoke(
     result.then(undefined, () => {});
     throw new Error(`sync function ${name} returned a thenable`);
   }
+  return result;
+}
+
+async function invoke(
+  player: RegisteredPlayer,
+  profile: Profile,
+  name: string,
+  args: unknown[],
+  status: CallStatus | undefined,
+  called?: Record<string, true>,
+): Promise<any> {
+  const result = invokeSync(player, profile, name, args, status, called);
   return profile === "async" ? await result : result;
 }
+
+// A native library holds one vtable per trait, which a second registration
+// would re-point. A host on a native library therefore hands out one player
+// object and no `fresh`. Keyed by player so that a fresh player registers
+// again.
+const registrations = new WeakMap<object, Record<string, true>>();
 
 function context(
   player: RegisteredPlayer,
@@ -263,6 +298,26 @@ function context(
     },
     callNoStatus: (name: string, ...args: unknown[]) =>
       invoke(player, profile, name, args, undefined, called),
+    callSync(name: string, ...args: unknown[]) {
+      if (profile !== "sync") {
+        throw new Error("callSync needs the sync profile");
+      }
+      const status: CallStatus = { code: 0 };
+      const value = invokeSync(player, profile, name, args, status, called);
+      return { value, status };
+    },
+    async registerOnce(initFn: string, vtable: object) {
+      let done = registrations.get(player);
+      if (done === undefined) {
+        done = {};
+        registrations.set(player, done);
+      }
+      if (done[initFn]) {
+        return;
+      }
+      await invoke(player, profile, initFn, [vtable], undefined, called);
+      done[initFn] = true;
+    },
     alloc: (n) => player.rustbuffer_alloc(n),
     free: (view) => player.rustbuffer_free(view),
     async rejects(guard, fn) {
@@ -464,7 +519,6 @@ export async function runCases(
   const covered: Record<string, true> = {};
   const results: CaseResult[] = [];
   const problems: string[] = [];
-  let ran = 0;
   let shared!: RegisteredPlayer;
 
   try {
@@ -481,7 +535,6 @@ export async function runCases(
         continue;
       }
       host.log(`start: ${c.id}`);
-      ran++;
       const called: Record<string, true> = {};
       let failure: string | undefined;
       try {
@@ -509,14 +562,16 @@ export async function runCases(
 
   if (prefixes.length > 0 && selected.length === 0) {
     problems.push(`filter "${host.filter}" matched no cases`);
-  } else if (ran === 0) {
+  } else if (selected.length === 0) {
     problems.push("no cases ran");
   }
   staleTodos(rung, cases, todo).forEach((p) => problems.push(p));
   // A todo or not-applicable case may be an export's only caller, and every
   // rung script runs on every flavour, so such a rung cannot cover its exports.
   const coverageChecked =
-    prefixes.length === 0 && count(results, "pass", "fail") === results.length;
+    prefixes.length === 0 &&
+    selected.length > 0 &&
+    count(results, "pass", "fail") === results.length;
   if (coverageChecked) {
     const names = Object.keys(shared);
     const owned = names.filter((n) => ownerRung(n) === rung);

@@ -7,31 +7,12 @@
 // Rung 1: scalars, the checksums and the contract version.
 import { defineCase, ownerRung, runRung } from "@/conformance";
 import type { CaseContext } from "@/conformance";
+import { same } from "@/conformance-support";
 import { host } from "@/generated/conformance-host";
 import { fn, LEAK_COUNTER } from "./support";
 import { TODO } from "./todo";
 
 const ALL = ["sync", "async"] as const;
-
-// `Object.is`: unlike `==` it never equates 1 and 1n, and unlike `===` it
-// equates NaN with NaN and tells -0 from 0.
-function same(
-  t: CaseContext,
-  actual: unknown,
-  expected: unknown,
-  what: string,
-) {
-  t.assert.assertTrue(
-    Object.is(actual, expected),
-    () =>
-      `${what}: expected ${show(expected)} (${typeof expected}), ` +
-      `got ${show(actual)} (${typeof actual})`,
-  );
-}
-
-function show(v: unknown): string {
-  return Object.is(v, -0) ? "-0" : String(v);
-}
 
 async function echo(t: CaseContext, type: string, values: unknown[]) {
   for (let i = 0; i < values.length; i++) {
