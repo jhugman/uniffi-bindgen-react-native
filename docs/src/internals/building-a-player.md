@@ -59,8 +59,9 @@ The rest of the wiring for a new flavour:
 
 - a `Flavor` variant in `crates/ubrn_fixture_testing/src/lib.rs`, with its entries in `tsconfig_runtimes`;
 - the flavour on each line of `build_conformance_testcases!` in `fixtures/conformance/tests/test_bindings.rs`;
-- a module under `selftest` in the same file, which runs [`r00_selftest.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r00_selftest.ts) and expects it to fail;
-- a key in [`todo.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/todo.ts);
+- for a sync player, the flavour on each line of the same macro in `fixtures/conformance-sync/tests/test_bindings.rs`, which holds rungs 6 and 7;
+- a module under `selftest` in `fixtures/conformance/tests/test_bindings.rs`, which runs [`r00_selftest.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r00_selftest.ts) and expects it to fail;
+- a key in [`todo.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/todo.ts) and, for a sync player, in the second crate's [`todo.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance-sync/tests/bindings/todo.ts);
 - a CI job, or a step in one.
 
 Bindings generated for `wasm2` take any player through the `setNativeModule` that each `-ffi.ts` exports, so a player for another JavaScript host can start from those. A JSI player can start from `jsi2`'s bindings, with its own shim in place of `runtimes/jsi/cpp/shim.cpp`.
@@ -121,7 +122,7 @@ A player without `unwind` should offer `fresh()`. A trap can leave an instance i
 
 ## Climbing the ladder
 
-Start by adding the flavour to `todo.ts` with an empty list:
+Start by adding the flavour to `todo.ts` with an empty list, in both crates for a sync player:
 
 ```typescript
 export const TODO: TodoList = { napi: {}, wasm2: {}, jsi2: {}, myplayer: {} };
@@ -148,13 +149,20 @@ myplayer: {
 
 A todo case that fails with that text is reported as todo, and the rung still passes. One that fails some other way fails the rung, so a todo hides only the failure it names. A todo case that passes fails the rung and asks for its entry to be removed, and an entry that names no case of its rung fails that rung, so the list cannot go stale. A rung with a todo case does not check its coverage.
 
-Climb until the list is empty. Then run every rung unfiltered, so coverage is checked:
+Rungs 6 and 7 are in the second crate, so a sync player climbs them there:
+
+```sh
+UBRN_CONFORMANCE_FILTER=r06. cargo test -p uniffi-fixture-conformance-sync -- myplayer::r06_callbacks
+```
+
+Climb until the lists are empty. Then run every rung unfiltered, in both crates, so coverage is checked:
 
 ```sh
 cargo test -p uniffi-fixture-conformance -- myplayer::
+cargo test -p uniffi-fixture-conformance-sync -- myplayer::
 ```
 
-That pattern also selects `selftest::myplayer::a_failing_case_fails_the_run`.
+The first pattern also selects `selftest::myplayer::a_failing_case_fails_the_run`. The selftest is the main crate's alone, so the second selects none. A channel skips the second crate: its bindings come from the `--async` bindgen, which cannot build it.
 
 ## Reading the summary
 
@@ -175,10 +183,10 @@ Lines before the summary start with one of these prefixes. A `start:` line goes 
 | `todo:` | The case failed with the text its `todo.ts` entry expects. The reason follows the failure. |
 | `todo passed:` | The case passed, but has a `todo.ts` entry. Remove the entry. |
 | `not applicable:` | The case's profile or capabilities do not match the host. |
-| `problem:` | The run itself is wrong: a filter that matched nothing, no case ran, `no passing case called <export>`, `rung <n> owns no exports`, a todo entry that names no case, or, in rung 1, `no rung owns <export>`. Also `close failed: <detail>`, `close timed out after <n> ms`, and `unexpected error: timed out after <n> ms opening the player`. |
+| `problem:` | The run itself is wrong: a filter that matched nothing, `no cases ran` (the script selected no cases), `no passing case called <export>`, `rung <n> owns no exports`, a todo entry that names no case, or, in rung 1, `no rung owns <export>`. Also `close failed: <detail>`, `close timed out after <n> ms`, and `unexpected error: timed out after <n> ms opening the player`. |
 | `coverage: not checked (<t> todo, <a> not applicable)` | An unfiltered run with a todo or not-applicable case, so coverage was skipped. |
 
-The summary counts each case once: `passed`, `failed` (including `todo passed`), `todo` and `not applicable`. The rung fails if `failed` is non-zero or there is a problem.
+The summary counts each case once: `passed`, `failed` (including `todo passed`), `todo` and `not applicable`. The rung fails if `failed` is non-zero or there is a problem. A rung whose every case is not applicable passes, without checking coverage: the player lacks what the rung needs, which is not a fault.
 
 The harness adds its own failures:
 
@@ -188,6 +196,38 @@ The harness adds its own failures:
 - `exited with <status>, but <summary>`: the script exited cleanly although its summary counts a failure, so the host lost the runner's failure.
 
 A single case also has its own timeout, 10 seconds, after which it fails with `timed out after 10000 ms`. The same limit applies around the steps outside the case body, so a case's details may read `timed out after <n> ms reading <counter>`, the leak check's counter read, or, for an isolated case, `timed out after <n> ms opening the player`. A channel host also writes `worker failed: <why>` to stderr when its Worker errors or exits before `close()`; the calls that follow then fail at once, not after the timeout.
+
+## Callbacks
+
+From rung 5 on, Rust calls into JavaScript. The player turns a JavaScript function into a C function pointer of the shape its `callbacks` entry gives; see [`callbacks`](player-definitions.md#callbacks).
+
+A sync method of a callback interface has both `outReturn` and `hasRustCallStatus` set. Its function receives the lifted arguments, the object's handle first, and returns a `UniffiResult`:
+
+- `{ pointee }` on success, or `{ code: 0 }` when the method returns nothing;
+- `{ code, errorBuf }` on failure: code 1 for the method's own error, code 2 for an unexpected one.
+
+The player writes the rest. On code 0 it writes `pointee` through the out-return pointer. It always writes the status, and on a failure copies or adopts `errorBuf`. Rust frees both a returned `RustBuffer` and an error buffer, and rung 6's leak checks would see either one left behind.
+
+Free and clone have neither flag. Free returns nothing, and clone returns a handle directly.
+
+Generated method callbacks never throw: `uniffiTraitInterfaceCall` catches a throw and returns it as a failure. A generated free or clone can throw, on a stale handle, and today each player handles that differently: napi and jsi2 swallow the throw, and wasm2 unwinds through it. That is not yet a rule, so the suite does not test it.
+
+## Registering a vtable in a case
+
+A case registers each vtable with `t.registerOnce(initFn, vtable)`, which calls the init export the first time per player object and init function, and does nothing after that. Registration is memoised because a native library holds one vtable per trait, in a static: a second registration would re-point it, and on wasm2 it would also allocate a struct the leak check sees. A leak check's second run, and a later case on the same player, therefore reuse the first registration.
+
+That memo is keyed by the player object, which puts a rule on the host. **A host on a native library returns one player object from `open()`, and has no `fresh`.** A second object over the same library would register again. wasm2's `fresh` is safe, because each fresh instance is a new library.
+
+Each rung script keeps one vtable per trait at module scope, since it outlives every case, and two helpers from `typescript/testing/conformance-support.ts` go with it:
+
+- **`Handles`** is the trait's handle map. It mints odd `bigint` handles, and its clone mints a new handle, as generated code's map does. A case may insert an explicit handle, such as one above 2<sup>53</sup>.
+- **`guard(record, fn, onThrow)`** wraps every vtable function. A throw goes into `record`, and the player gets `onThrow()`'s result instead: a failure with code 2 from a method, nothing from a free, and the given handle back from a clone. Each case then checks that `record` is empty. Players differ on a throw, so letting one through would test the player's accident, not the contract.
+
+## Re-entry
+
+A sync callback may call back into Rust before it returns. `t.call` returns a Promise, which cannot settle while Rust waits on the callback, so the callback uses `t.callSync(name, ...args)` instead. It returns `{ value, status }` at once, and needs the `sync` profile.
+
+Rung 7 calls back into the very export that is waiting. A player that keeps per-export state across a call, such as a status slot, then has two calls sharing it. wasm2 did: its dispatchers reserve scratch per export at registration, so the inner call's error overwrote the outer call's status. A nested call there now saves the scratch on entry and restores it on exit.
 
 ## Reaching the suite from a channel
 
@@ -212,6 +252,17 @@ The leak check differs on a channel:
 - **The async canary leaks in Rust.** A returned view on a channel is a copy that JavaScript owns, and the receiver has already freed Rust's buffer, so the caller cannot leak one. `r02.leak-canary` calls `harness_leak`, which keeps bytes in Rust for good.
 - **There is no trampoline count.** A sender does not expose `$uniffiTrampolineCount()`, so the check reads the crate's live allocation count alone.
 - **Some rung 2 cases never cross the port.** On a sender, `rustbuffer_alloc` returns a plain `Uint8Array` and `rustbuffer_free` does nothing, so `r02.alloc-then-free` and `r02.alloc-zero` test only that. Cases that pass a buffer to Rust do cross it.
+
+### Channels and sync callbacks
+
+Rust calls a callback synchronously, and a port can only answer later. The receiver therefore handles each callback by its shape:
+
+- **It forwards a callback that returns nothing and takes no status**, such as a free: it posts the call to the caller and returns at once.
+- **It answers clone itself.** It keeps the reference count and forwards only a handle's last free. So on a channel, rung 5 expects clone to return the handle it was given.
+- **It answers an async method's out-return struct at once**, with a local handle, and the caller's reply settles it later. No rung covers that path yet.
+- **It fails any other sync callback that takes a status**, with status 2, rather than throwing through the player.
+
+No uniffi shape reaches what is left. Generated `--async` code has no sync methods, so only a hand-written table reaches the refusal, and the suite has no case for it.
 
 ## Finishing on the fixtures
 
