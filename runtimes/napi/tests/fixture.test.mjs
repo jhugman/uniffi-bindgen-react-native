@@ -3,6 +3,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
+// napi against the simple fixture's real uniffi exports, with hand-written
+// definitions: async calls, a struct passed by value, an async foreign trait, and
+// a sync trait method Rust calls from another thread.
+//
+// A sync trait method called on the JS thread is the conformance suite's rung 6,
+// in fixtures/conformance-sync. The cross-thread test stays here until rung 11
+// covers it.
 import { test } from "node:test";
 import assert from "node:assert";
 import lib from "../lib.js";
@@ -85,10 +92,10 @@ test("fixture: async_add(3, 4) = 7 (async scalar)", async () => {
   assert.strictEqual(result, 7);
 });
 
-// Shared Calculator VTable registration definitions.
+// Calculator VTable registration definitions.
 //
 // The UniFFI 0.31 VTable struct for Calculator has this C layout:
-//   { uniffi_free, uniffi_clone, add, concatenate }
+//   { uniffi_free, uniffi_clone, add }
 // Each method callback uses the "out-return" convention: the return value is
 // written through an out-pointer argument, and the C function itself returns void.
 const CALCULATOR_CALLBACKS = {
@@ -108,12 +115,6 @@ const CALCULATOR_CALLBACKS = {
     hasRustCallStatus: true,
     outReturn: true,
   },
-  callback_calculator_concatenate: {
-    args: [FfiType.UInt64, FfiType.RustBuffer, FfiType.RustBuffer],
-    ret: FfiType.RustBuffer,
-    hasRustCallStatus: true,
-    outReturn: true,
-  },
 };
 
 const CALCULATOR_STRUCT = {
@@ -124,10 +125,6 @@ const CALCULATOR_STRUCT = {
       type: FfiType.Callback("callback_calculator_clone"),
     },
     { name: "add", type: FfiType.Callback("callback_calculator_add") },
-    {
-      name: "concatenate",
-      type: FfiType.Callback("callback_calculator_concatenate"),
-    },
   ],
 };
 
@@ -137,80 +134,7 @@ const CALCULATOR_VTABLE_JS = {
   add: (handle, a, b) => {
     return { code: 0, pointee: a + b };
   },
-  concatenate: (handle, aBuf, bBuf) => {
-    return { code: 0, pointee: lowerString(liftString(aBuf) + liftString(bBuf)) };
-  },
 };
-
-test("fixture: Calculator.add via VTable (sync callback, scalar)", () => {
-  const nm = openAndRegister(
-    {
-      [`uniffi_${CRATE}_fn_init_callback_vtable_calculator`]: {
-        args: [FfiType.Reference(FfiType.Struct("VTable_Calculator"))],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      [`uniffi_${CRATE}_fn_func_use_calculator`]: {
-        args: [FfiType.UInt64, FfiType.UInt32, FfiType.UInt32],
-        ret: FfiType.UInt32,
-        hasRustCallStatus: true,
-      },
-    },
-    CALCULATOR_CALLBACKS,
-    CALCULATOR_STRUCT,
-  );
-
-  // Register VTable
-  nm[`uniffi_${CRATE}_fn_init_callback_vtable_calculator`](
-    CALCULATOR_VTABLE_JS,
-  );
-
-  // Call use_calculator(calc_handle, 3, 4) => should invoke add(3,4) => 7
-  const status2 = { code: 0 };
-  const result = nm[`uniffi_${CRATE}_fn_func_use_calculator`](
-    1n,
-    3,
-    4,
-    status2,
-  );
-  assert.strictEqual(status2.code, 0);
-  assert.strictEqual(result, 7);
-});
-
-test("fixture: Calculator.concatenate via VTable (sync callback, string)", () => {
-  const nm = openAndRegister(
-    {
-      [`uniffi_${CRATE}_fn_init_callback_vtable_calculator`]: {
-        args: [FfiType.Reference(FfiType.Struct("VTable_Calculator"))],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      [`uniffi_${CRATE}_fn_func_use_calculator_strings`]: {
-        args: [FfiType.UInt64, FfiType.RustBuffer, FfiType.RustBuffer],
-        ret: FfiType.RustBuffer,
-        hasRustCallStatus: true,
-      },
-    },
-    CALCULATOR_CALLBACKS,
-    CALCULATOR_STRUCT,
-  );
-
-  // Register VTable
-  nm[`uniffi_${CRATE}_fn_init_callback_vtable_calculator`](
-    CALCULATOR_VTABLE_JS,
-  );
-
-  // Call use_calculator_strings(calc_handle, "Hello, ", "World!") => "Hello, World!"
-  const status2 = { code: 0 };
-  const result = nm[`uniffi_${CRATE}_fn_func_use_calculator_strings`](
-    1n,
-    lowerString("Hello, "),
-    lowerString("World!"),
-    status2,
-  );
-  assert.strictEqual(status2.code, 0);
-  assert.strictEqual(liftString(result), "Hello, World!");
-});
 
 test("fixture: Calculator.add from background thread (async + cross-thread VTable)", async () => {
   const nm = openAndRegister(

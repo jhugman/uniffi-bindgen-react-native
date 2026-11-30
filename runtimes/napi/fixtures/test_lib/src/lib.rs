@@ -36,13 +36,6 @@ pub extern "C" fn uniffi_test_fn_add(a: i32, b: i32, status: &mut RustCallStatus
     a + b
 }
 
-// A handle above 2^53, which no uniffi crate on a desktop returns.
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_handle(status: &mut RustCallStatus) -> u64 {
-    status.code = 0;
-    0xDEAD_BEEF_1234_5678u64
-}
-
 // --- RustBuffer helpers ---
 
 /// Census of the `RustBuffer` allocations this fixture currently owns.
@@ -404,21 +397,6 @@ pub extern "C" fn uniffi_test_fn_init_buffer_vtable(
     });
 }
 
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_use_buffer_vtable(
-    handle: u64,
-    status: &mut RustCallStatus,
-) -> u32 {
-    status.code = 0;
-    let guard = STORED_BUFFER_VTABLE.lock().unwrap();
-    if let Some(vtable) = guard.as_ref() {
-        let mut cb_status = new_cb_status();
-        (vtable.process)(handle, alloc_rustbuffer(&[1, 2, 3, 4, 5]), &mut cb_status)
-    } else {
-        0
-    }
-}
-
 static BUFFER_THREAD_RESULT: AtomicI32 = AtomicI32::new(0);
 static BUFFER_THREAD_DONE: AtomicBool = AtomicBool::new(false);
 
@@ -480,31 +458,6 @@ pub extern "C" fn uniffi_test_fn_init_buffer_returner_vtable(
         get_data: vtable.get_data,
         free: vtable.free,
     });
-}
-
-/// Calls get_data, reads the returned buffer, sums the bytes, frees the buffer, returns the sum.
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_use_buffer_returner(
-    handle: u64,
-    status: &mut RustCallStatus,
-) -> u32 {
-    status.code = 0;
-    let guard = STORED_BUFFER_RETURNER_VTABLE.lock().unwrap();
-    if let Some(vtable) = guard.as_ref() {
-        let mut cb_status = new_cb_status();
-        let buf = (vtable.get_data)(handle, &mut cb_status);
-        let len = buf.len as usize;
-        let mut sum: u32 = 0;
-        if len > 0 && !buf.data.is_null() {
-            for i in 0..len {
-                sum += unsafe { *buf.data.add(i) } as u32;
-            }
-        }
-        free_buffer(buf);
-        sum
-    } else {
-        0
-    }
 }
 
 static RETURNER_THREAD_RESULT: AtomicI32 = AtomicI32::new(0);
@@ -594,166 +547,6 @@ pub extern "C" fn uniffi_test_fn_init_scalar_echo_vtable(
         echo_f64: vtable.echo_f64,
         free: vtable.free,
     });
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_echo_u8_via_vtable(
-    handle: u64,
-    value: u8,
-    status: &mut RustCallStatus,
-) -> u8 {
-    status.code = 0;
-    let guard = STORED_SCALAR_ECHO_VTABLE.lock().unwrap();
-    if let Some(vt) = guard.as_ref() {
-        let mut s = new_cb_status();
-        (vt.echo_u8)(handle, value, &mut s)
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_echo_i8_via_vtable(
-    handle: u64,
-    value: i8,
-    status: &mut RustCallStatus,
-) -> i8 {
-    status.code = 0;
-    let guard = STORED_SCALAR_ECHO_VTABLE.lock().unwrap();
-    if let Some(vt) = guard.as_ref() {
-        let mut s = new_cb_status();
-        (vt.echo_i8)(handle, value, &mut s)
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_echo_u16_via_vtable(
-    handle: u64,
-    value: u16,
-    status: &mut RustCallStatus,
-) -> u16 {
-    status.code = 0;
-    let guard = STORED_SCALAR_ECHO_VTABLE.lock().unwrap();
-    if let Some(vt) = guard.as_ref() {
-        let mut s = new_cb_status();
-        (vt.echo_u16)(handle, value, &mut s)
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_echo_i16_via_vtable(
-    handle: u64,
-    value: i16,
-    status: &mut RustCallStatus,
-) -> i16 {
-    status.code = 0;
-    let guard = STORED_SCALAR_ECHO_VTABLE.lock().unwrap();
-    if let Some(vt) = guard.as_ref() {
-        let mut s = new_cb_status();
-        (vt.echo_i16)(handle, value, &mut s)
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_echo_u32_via_vtable(
-    handle: u64,
-    value: u32,
-    status: &mut RustCallStatus,
-) -> u32 {
-    status.code = 0;
-    let guard = STORED_SCALAR_ECHO_VTABLE.lock().unwrap();
-    if let Some(vt) = guard.as_ref() {
-        let mut s = new_cb_status();
-        (vt.echo_u32)(handle, value, &mut s)
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_echo_i32_via_vtable(
-    handle: u64,
-    value: i32,
-    status: &mut RustCallStatus,
-) -> i32 {
-    status.code = 0;
-    let guard = STORED_SCALAR_ECHO_VTABLE.lock().unwrap();
-    if let Some(vt) = guard.as_ref() {
-        let mut s = new_cb_status();
-        (vt.echo_i32)(handle, value, &mut s)
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_echo_u64_via_vtable(
-    handle: u64,
-    value: u64,
-    status: &mut RustCallStatus,
-) -> u64 {
-    status.code = 0;
-    let guard = STORED_SCALAR_ECHO_VTABLE.lock().unwrap();
-    if let Some(vt) = guard.as_ref() {
-        let mut s = new_cb_status();
-        (vt.echo_u64)(handle, value, &mut s)
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_echo_i64_via_vtable(
-    handle: u64,
-    value: i64,
-    status: &mut RustCallStatus,
-) -> i64 {
-    status.code = 0;
-    let guard = STORED_SCALAR_ECHO_VTABLE.lock().unwrap();
-    if let Some(vt) = guard.as_ref() {
-        let mut s = new_cb_status();
-        (vt.echo_i64)(handle, value, &mut s)
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_echo_f32_via_vtable(
-    handle: u64,
-    value: f32,
-    status: &mut RustCallStatus,
-) -> f32 {
-    status.code = 0;
-    let guard = STORED_SCALAR_ECHO_VTABLE.lock().unwrap();
-    if let Some(vt) = guard.as_ref() {
-        let mut s = new_cb_status();
-        (vt.echo_f32)(handle, value, &mut s)
-    } else {
-        0.0
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_echo_f64_via_vtable(
-    handle: u64,
-    value: f64,
-    status: &mut RustCallStatus,
-) -> f64 {
-    status.code = 0;
-    let guard = STORED_SCALAR_ECHO_VTABLE.lock().unwrap();
-    if let Some(vt) = guard.as_ref() {
-        let mut s = new_cb_status();
-        (vt.echo_f64)(handle, value, &mut s)
-    } else {
-        0.0
-    }
 }
 
 // --- Cross-thread callback with RustBuffer ---
@@ -916,7 +709,6 @@ pub extern "C" fn uniffi_test_fn_call_buffer_returning_callback(
 // owns and frees, as uniffi's generated code does. Generated JS lowers the error through
 // `rustbuffer_alloc`, so the runtime must adopt that view or orphan it.
 pub type ErroringCallback = extern "C" fn(u64, &mut RustCallStatus) -> u32;
-pub type ErroringOutReturnCallback = extern "C" fn(u64, *mut u32, &mut RustCallStatus);
 
 /// The callback's error length after freeing it, or -1 if it reported no error.
 fn take_callback_error(cb_status: RustCallStatus) -> i32 {
@@ -936,18 +728,6 @@ pub extern "C" fn uniffi_test_fn_call_erroring_callback(
     status.code = 0;
     let mut cb_status = new_cb_status();
     cb(1, &mut cb_status);
-    take_callback_error(cb_status)
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_call_erroring_out_return_callback(
-    cb: ErroringOutReturnCallback,
-    status: &mut RustCallStatus,
-) -> i32 {
-    status.code = 0;
-    let mut cb_status = new_cb_status();
-    let mut out = 0u32;
-    cb(1, &mut out, &mut cb_status);
     take_callback_error(cb_status)
 }
 
