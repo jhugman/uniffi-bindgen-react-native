@@ -10,6 +10,7 @@ name = "uniffi_conformance"
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
+conformance-alloc = { path = "../conformance-alloc" }
 thiserror = "2"
 uniffi = { workspace = true }
 
