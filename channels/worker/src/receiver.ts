@@ -4,6 +4,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
 import {
+  CALL_UNEXPECTED_ERROR,
   UniffiInternalError,
   type ModuleDefinitions,
   type UniffiRustCallStatus,
@@ -385,12 +386,35 @@ export class ReceiverCore {
     }
 
     // Rust wants a value now, and a port can only answer later.
+    const message =
+      `worker: callback "${plan.name}" needs a synchronous reply, which a channel cannot give; ` +
+      "make the method `async fn` in Rust";
+
+    if (plan.hasRustCallStatus) {
+      // Generated `--async` code never registers a sync method, so only a
+      // hand-written definition lands here. Failing the call keeps the error
+      // on Rust's side; a throw would unwind through the player instead.
+      // wasm2 reads the failure from what this returns. napi passes a method
+      // without an out-return its status as the last argument, and reads that.
+      return (...args: unknown[]) => {
+        this.releaseIfInvocation(id, lifetime);
+        const failure = {
+          code: CALL_UNEXPECTED_ERROR,
+          errorBuf: new TextEncoder().encode(message),
+        };
+        const status = plan.outReturn ? undefined : args[plan.args.length];
+        if (status !== null && typeof status === "object") {
+          Object.assign(status, failure);
+        }
+        return failure;
+      };
+    }
+
+    // No uniffi callback shape is both sync and status-less, so this is
+    // unreachable from generated code; a throw is the only way to refuse.
     return () => {
       this.releaseIfInvocation(id, lifetime);
-      throw new Error(
-        `worker: callback "${plan.name}" needs a synchronous reply, which a channel cannot give; ` +
-          "make the method `async fn` in Rust",
-      );
+      throw new Error(message);
     };
   }
 }

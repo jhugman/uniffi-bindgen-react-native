@@ -10,7 +10,7 @@ import {
   type MessagePort,
   type Transferable as NodeTransferable,
 } from "node:worker_threads";
-import { FfiType } from "@ubjs/core";
+import { CALL_UNEXPECTED_ERROR, FfiType } from "@ubjs/core";
 import { createReceiver, ReceiverCore } from "../src/receiver.js";
 import { compilePlan } from "../src/plan.js";
 import type { ChannelMessage } from "../src/messages.js";
@@ -434,10 +434,71 @@ test("an async RustBuffer result is the player's own copy, transferred without a
   }
 });
 
-test("a sync vtable method throws asking for an async fn, and nothing reaches the client", async () => {
+test("a sync vtable method fails to Rust with status 2, and nothing reaches the client", async () => {
   const { port1, port2 } = new MessageChannel();
-  const { player } = fakePlayer();
+  const { player, state } = fakePlayer();
   const r = createReceiver(DEFS, player, port1);
+  const s = senderSide(port2);
+  try {
+    s.post({
+      kind: "call",
+      id: 1,
+      fn: "init_vtable",
+      args: [
+        { uniffi_free: 1, uniffi_clone: 2, notify: 3, async_m: 4, sync_m: 5 },
+      ],
+    });
+    await s.next();
+    s.post({
+      kind: "call",
+      id: 2,
+      fn: "sync_method",
+      args: [5n],
+    });
+    const ret = (await s.next()) as any;
+    assert.strictEqual(ret.kind, "return");
+    assert.strictEqual(ret.id, 2);
+    assert.strictEqual(ret.ok, true);
+    assert.strictEqual(ret.status.code, 2);
+    assert.match(new TextDecoder().decode(ret.status.errorBuf), /async fn/);
+    const result = state.syncResult as any;
+    assert.deepStrictEqual(Object.keys(result).sort(), ["code", "errorBuf"]);
+    assert.strictEqual(result.code, CALL_UNEXPECTED_ERROR);
+    assert.ok(result.errorBuf instanceof Uint8Array);
+    // The next message is this call's return, so no callback reached the client.
+    s.post({ kind: "call", id: 3, fn: "add", args: [1, 2] });
+    const next = (await s.next()) as any;
+    assert.strictEqual(next.kind, "return");
+    assert.strictEqual(next.id, 3);
+    assert.strictEqual(next.value, 3);
+  } finally {
+    r.close();
+    port2.close();
+  }
+});
+
+test("a sync vtable method with napi's status argument fails to Rust through it", async () => {
+  // napi hands a method with no out-return its status as the last argument,
+  // and reads the failure back from it.
+  const defs = {
+    ...DEFS,
+    callbacks: {
+      ...DEFS.callbacks,
+      SyncM: { ...DEFS.callbacks.SyncM, outReturn: false },
+    },
+  };
+  const { port1, port2 } = new MessageChannel();
+  const { player, state } = fakePlayer();
+  player.sync_method = (
+    h: bigint,
+    status: { code: number; errorBuf?: Uint8Array },
+  ) => {
+    const arg: { code: number; errorBuf?: Uint8Array } = { code: 0 };
+    state.vtable.sync_m(h, arg);
+    status.code = arg.code;
+    status.errorBuf = arg.errorBuf;
+  };
+  const r = createReceiver(defs, player, port1);
   const s = senderSide(port2);
   try {
     s.post({
@@ -452,8 +513,8 @@ test("a sync vtable method throws asking for an async fn, and nothing reaches th
     s.post({ kind: "call", id: 2, fn: "sync_method", args: [5n] });
     const ret = (await s.next()) as any;
     assert.strictEqual(ret.kind, "return");
-    assert.strictEqual(ret.ok, false);
-    assert.match(ret.error.message, /SyncM.*async fn/);
+    assert.strictEqual(ret.status.code, CALL_UNEXPECTED_ERROR);
+    assert.match(new TextDecoder().decode(ret.status.errorBuf), /async fn/);
   } finally {
     r.close();
     port2.close();

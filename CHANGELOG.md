@@ -11,6 +11,7 @@
 
 ### Fixes
 
+- `@ubjs/worker`: a sync callback method in a hand-written definitions table now fails its Rust call, with a message to make the method `async fn`, rather than throwing through the player.
 - `@ubjs/wasm`: a `u32` or `u64` that Rust returns arrives unsigned, so `u32::MAX` is `4294967295` rather than `-1`.
 - `@ubjs/wasm`: a bytes, record, list or optional argument is no longer lost when a later argument to the same call is big enough to grow wasm memory.
 - `@ubjs/wasm`: a `u32`, `u64` or handle that Rust passes to a callback, and a handle that Rust returns, arrive unsigned, and a callback's 16-bit return no longer overwrites the two bytes after it.
