@@ -268,3 +268,40 @@ test("shape ids are not capped at 255", async () => {
   }
   assert.ok(slot > 255, `expected a slot past the old cap, got ${slot}`);
 });
+
+// Trampolines are called through `__indirect_function_table`, as Rust's
+// `call_indirect` does. A def with an out-return and a status takes two
+// trailing pointers, kept here at fixed addresses below the allocator's
+// 1024 start.
+const OUT_RET = 512;
+const OUT_STATUS = 576;
+
+test("a 16-bit out-return writes two bytes and no more", async () => {
+  const cases: [typeof FfiType.UInt16, number, number[]][] = [
+    [FfiType.UInt16, 0xbeef, [0xef, 0xbe, 0xaa, 0xaa]],
+    [FfiType.Int16, -2, [0xfe, 0xff, 0xaa, 0xaa]],
+  ];
+  for (const [ret, value, expected] of cases) {
+    const def = {
+      args: [],
+      ret,
+      hasRustCallStatus: true,
+      outReturn: true,
+    };
+    const { mod } = await openHost();
+    const slot = mod.callbacks.installCallbackFunction(
+      () => ({ code: 0, pointee: value }),
+      def,
+    );
+    const bytes = new Uint8Array(mod.memory.buffer());
+    bytes.fill(0xaa, OUT_RET, OUT_RET + 8);
+    bytes[OUT_STATUS] = 0xaa;
+    const table = mod.exports.__indirect_function_table as WebAssembly.Table;
+    table.get(slot)(OUT_RET, OUT_STATUS);
+    assert.deepStrictEqual(
+      Array.from(bytes.subarray(OUT_RET, OUT_RET + 4)),
+      expected,
+    );
+    assert.strictEqual(bytes[OUT_STATUS], 0);
+  }
+});

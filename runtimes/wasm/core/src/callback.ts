@@ -55,6 +55,17 @@ function liftCallbackArg(ctx: LiftContext, t: FfiTypeDesc, raw: any): any {
   if (t.tag === "Callback") {
     return wrapWasmCallback(ctx, t.name, raw as number);
   }
+  // Wasm integers are signed, so the unsigned 32- and 64-bit args are
+  // reinterpreted; u8 and u16 arrive zero-extended already.
+  if (t.tag === "UInt32") {
+    return (raw as number) >>> 0;
+  }
+  if (t.tag === "UInt64") {
+    return BigInt.asUintN(64, raw as bigint);
+  }
+  if (t.tag === "Handle") {
+    return BigInt.asUintN(64, raw as bigint);
+  }
   return raw;
 }
 
@@ -223,6 +234,9 @@ function writeReturnValue(
       return;
     case "UInt16":
     case "Int16":
+      // Rust reads two bytes here; four would overwrite its neighbour.
+      memory.writeU16(ptr, value & 0xffff);
+      return;
     case "UInt32":
     case "Int32":
     case "VoidPointer":
@@ -545,9 +559,15 @@ export class CallbackTable {
     // (`Callback`) need a wasm-side lift before being handed to the user
     // closure: the wasm ABI passes those as i32 pointers / table indices,
     // but the codegen closure expects the lifted JS representation
-    // (`Uint8Array` / a callable wrapper).
+    // (`Uint8Array` / a callable wrapper). The unsigned 32- and 64-bit
+    // args and handles need one too, as wasm hands them over signed.
     const needsArgLift = argTypes.some(
-      (t) => t.tag === "RustBuffer" || t.tag === "Callback",
+      (t) =>
+        t.tag === "RustBuffer" ||
+        t.tag === "Callback" ||
+        t.tag === "UInt32" ||
+        t.tag === "UInt64" ||
+        t.tag === "Handle",
     );
     const ret = def.ret;
     const outReturn = def.outReturn;
@@ -588,6 +608,9 @@ export class CallbackTable {
         ? argTypes.map((t, i) => liftCallbackArg(liftCtx, t, wasmArgs[i]))
         : wasmArgs.slice(0, userArgCount);
       const result = fn(...userArgs);
+      // Free, clone and the dropped-future callback have neither pointer, and
+      // clone's handle is its direct return.
+      if (!outReturn && !hasStatus) return result;
       const code = hasStatus ? (result?.code ?? 0) | 0 : 0;
       if (outRetPtr >= 0 && code === 0) {
         const retValue = hasStatus ? result?.pointee : result;
