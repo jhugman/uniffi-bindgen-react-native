@@ -8,6 +8,7 @@ ubrn_macros::build_conformance_testcases! {
     "tests/bindings/r02_buffers.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
     "tests/bindings/r03_errors.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
     "tests/bindings/r04_handles.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
+    "tests/bindings/r05_vtables.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
 }
 
 // A suite that cannot fail proves nothing, so each flavour runs a script
