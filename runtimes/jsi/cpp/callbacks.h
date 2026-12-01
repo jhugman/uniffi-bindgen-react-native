@@ -61,21 +61,19 @@ struct AbortState {
 // runtime. A released waiter leaves its return bytes zeroed, which is what
 // core's unloading path produces anyway.
 //
-// Call it only on the thread that drains this module's CallInvoker, and only
-// with that runtime about to be destroyed. A released worker returns and pops
-// its frame, while a task already posted for it would write the callback's
-// result through out_return and RustCallStatus pointers into that same frame.
-// The task checks `aborted` before calling into JS and returns without doing
-// so, so a queued task that does run after an abort touches nothing; teardown
-// discarding the queue is the usual case, not the only defence.
+// Safe from any thread; call it only with that runtime about to be destroyed.
+// A released worker returns and pops its frame, while a task posted for it
+// would write the callback's result through out_return and RustCallStatus
+// pointers into that same frame. So an abort releases only workers whose task
+// has not started, and a task that starts afterwards checks `aborted` and
+// returns without calling into JS. A worker whose task is already running
+// stays parked until that task finishes and marks it done.
 //
-// The sole caller is ~UniffiPlayerRoot, and JSI promises neither half of that:
-// a host object's dtor runs on an unspecified thread and may be as late as
-// runtime shutdown. What holds it up is reachability. The root is owned by the
-// `uniffi` global and by every live module object, so nothing collects it while
-// the runtime those belong to is still serving calls. The caller checks the
-// thread half at runtime rather than trusting it: the shim builds with NDEBUG,
-// so its assert is documentation only.
+// The sole caller is ~UniffiPlayerRoot, which runs on the JS thread on iOS but
+// off it on Android, where React Native destroys the runtime on a background
+// thread. The runtime-about-to-die half holds by reachability: the root is
+// owned by the `uniffi` global and by every live module object, so nothing
+// collects it while the runtime those belong to is still serving calls.
 void abortModule(const ModuleCallbackInfo &info);
 
 // Mirror of core::RustCallStatusC (repr(C), natural alignment — do NOT pack).
@@ -226,7 +224,7 @@ struct ModuleCallbackInfo {
   // The host core drives this module's async calls with, or null when it has
   // none. Leaked, unlike this info: a late continuation can reach it after
   // the runtime is gone. Made once the runtime is bound, so it copies a real
-  // invoker and thread id.
+  // invoker and the module's abort state.
   ubrn_futures::FutureHostState *futureHost = nullptr;
 
   std::map<std::string, CallbackShape> callbacks; // callback name -> shape

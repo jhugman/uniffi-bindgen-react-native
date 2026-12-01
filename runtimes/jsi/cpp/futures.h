@@ -6,11 +6,11 @@
 // futures.h — the host the JSI player gives core's poll loop, and the entry
 // for an async function.
 //
-// Core runs every poll, complete and free on the JS thread, through the
-// host's schedule hook. Called on the JS thread, schedule queues a microtask,
-// so a future that is ready to progress polls again, and resolves, inside the
-// caller's task, before any timer or posted work. Called from any other thread
-// it posts through the module's CallInvoker, as a cross-thread callback does.
+// The JS thread starts each future; core then runs every poll, complete and
+// free on its `ubrn-player` thread, so async bodies never run on the JS thread.
+// The player thread copies each result out and queues its lift on the module's
+// completion queue, which asks the module's CallInvoker for one drain per
+// burst; the drain settles the Promises on the JS thread.
 #pragma once
 #include <jsi/jsi.h>
 
@@ -27,12 +27,10 @@ namespace ubrn_futures {
 struct FutureHostState;
 
 // The host for one registered module, made on its JS thread once `info` is
-// bound to its runtime. Leaked: a continuation that passed core's checks just
-// before the runtime went away can still reach schedule afterwards, and
-// everything schedule reads must still be there.
-//
-// Probes the runtime's microtask queue once. Async calls need it, so an entry
-// on a runtime without one throws rather than starting a future.
+// bound to its runtime, with its own completion queue. Leaked, queue and all: a
+// call the player thread finishes just as the runtime goes away can still reach
+// on_complete and the queue afterwards, and everything they read must still be
+// there.
 FutureHostState *createFutureHost(jsi::Runtime &rt,
                                   const ubrn_cb::ModuleCallbackInfo &info);
 

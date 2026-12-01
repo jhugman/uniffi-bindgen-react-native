@@ -7,7 +7,6 @@
 #include <jsi/jsi.h>
 
 #include <atomic>
-#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -379,7 +378,9 @@ std::atomic<uint64_t> g_rootTeardowns{0};
 // trampoline that outlives the runtime returns without touching it, rather than
 // dereferencing a destroyed one. It zeroes whatever return bytes the callback
 // has; an out_return callback has none, so Rust reads back
-// FfiDefault::ffi_default() with call_status.code still 0.
+// FfiDefault::ffi_default() with call_status.code still 0. A callback that
+// hands back a handle has no such default, so core reports an unexpected error
+// for it instead.
 //
 // Every module object built from this root holds a strong reference back to it,
 // so the set of armed modules and the root that disarms them live and die
@@ -399,28 +400,23 @@ public:
         resolver_(std::move(resolver)) {}
 
   ~UniffiPlayerRoot() override {
-    // Reachability makes this the runtime's own teardown (see abortModule), but
-    // JSI reserves the right to finalize a host object on any thread, so the
-    // thread is checked and not merely asserted: the shim ships with NDEBUG.
-    const bool onJsThread = std::this_thread::get_id() == jsThreadId_;
-    assert(onJsThread && "uniffi player root finalized off the JS thread");
+    // Reachability makes this the runtime's own teardown (see abortModule). It
+    // runs on the JS thread on iOS but not on Android, where React Native joins
+    // the JS thread and then destroys the runtime on a background thread.
     for (const auto &info : modules_) {
       // Per module, because one that fails must not strand the rest still
       // armed — and because a destructor that throws terminates.
       try {
-        // abortModule releases workers whose posted tasks still hold pointers
-        // into the frames those workers are about to pop, and only this thread
-        // discards those tasks before they can run. Off it, leave the workers
-        // parked: a stuck worker is a leak, a task writing a popped frame is
-        // memory corruption. Disarm regardless — a flag and a hook, safe from
-        // any thread, and the half that stops the next call reaching a dead
-        // runtime. A worker released here loops straight back into another
-        // call; what turns that call away is the aborted flag, which
-        // cb_dispatch checks before posting, since the disarm below has not run
-        // yet.
-        if (onJsThread) {
-          ubrn_cb::abortModule(*info);
-        }
+        // Abort on whichever thread this is. A worker parked in a callback,
+        // an async body on the one player thread included, would otherwise
+        // wait for good on a JS thread that will never drain its task.
+        // abortModule never releases a worker whose task is already writing
+        // its frame, so this is safe off the JS thread too. A worker released
+        // here loops straight back into another call; what turns that call
+        // away is the aborted flag, which cb_dispatch checks before posting,
+        // since the disarm below has not run yet. The disarm, a flag and a
+        // hook, stops the next call reaching a dead runtime.
+        ubrn_cb::abortModule(*info);
         ubrn_jsi_disarm(info->module);
       } catch (...) {
       }
@@ -794,7 +790,7 @@ jsi::Value makeRegister(jsi::Runtime &rt, std::string libPath,
         root->addModule(cbInfo);
         // After addModule, because making the host can throw, and a module
         // core accepted must already have the root that disarms it. After
-        // bindRuntime, because the host copies the invoker and thread id.
+        // bindRuntime, because the host copies the invoker and the abort state.
         if (!asyncSpecs.empty()) {
           cbInfo->futureHost = ubrn_futures::createFutureHost(rt, *cbInfo);
         }

@@ -588,7 +588,9 @@ pub unsafe extern "C" fn ubrn_jsi_free(m: *mut UbrnJsiModule) {
 /// returns without calling into the frontend, zeroing whatever return bytes it
 /// has. An `out_return` callback has none, so Rust reads back
 /// `FfiDefault::ffi_default()` with `call_status.code` still 0 — a successful
-/// empty return, not a reported failure. No new trampoline can be built.
+/// empty return, not a reported failure. A callback that hands back a handle
+/// has no such default, and reports an unexpected error instead. No new
+/// trampoline can be built.
 ///
 /// # Safety
 /// `m` must be null or a valid pointer to a live `UbrnJsiModule` from

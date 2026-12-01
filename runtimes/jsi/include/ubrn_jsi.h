@@ -124,7 +124,8 @@ void ubrn_jsi_free(UbrnJsiModule* m);
 // valid to call, but every trampoline it handed out now returns without calling
 // into the frontend, zeroing whatever return bytes it has. An out_return callback
 // has none, so Rust reads back FfiDefault::ffi_default() with call_status.code
-// still 0. No new trampoline or vtable can be built.
+// still 0. A callback that hands back a handle has no such default, and reports
+// an unexpected error instead. No new trampoline or vtable can be built.
 // Mirrors core::Module::disarm.
 void ubrn_jsi_disarm(UbrnJsiModule* m);
 

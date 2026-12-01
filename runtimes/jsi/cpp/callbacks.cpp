@@ -444,9 +444,11 @@ static void cb_on_js_thread_impl(const uint8_t *args, uint8_t *ret,
   // rather than trusting it. Returning, not throwing: core reaches this through
   // a plain `extern "C"` fn pointer on the same-thread path, where an exception
   // would unwind into Rust. Every synchronous vtable method is out_return, so
-  // ret_size is 0 here: Rust reads back FfiDefault::ffi_default() with
-  // call_status.code still 0, a successful empty return, not a reported
-  // failure.
+  // ret_size is 0 here: Rust reads back FfiDefault::ffi_default() with the
+  // status core set before calling. That is a successful empty return, not a
+  // reported failure, unless the method hands back a handle: a handle has no
+  // empty value, so core sets an unexpected error for those, and it stands on
+  // every path through this file that does not write a status.
   if (!shape.slotsValid) {
     return;
   }
@@ -573,10 +575,8 @@ static void cb_on_js_thread_impl(const uint8_t *args, uint8_t *ret,
 // Core invokes this through a plain `extern "C"` fn pointer, which rustc marks
 // nounwind — on the same-thread path it is called straight from
 // `trampoline_body`. A C++ exception crossing that frame is undefined
-// behaviour, so nothing may escape here. Every synchronous vtable method is
-// out_return, so ret_size is 0 here: Rust reads back FfiDefault::ffi_default()
-// with call_status.code still 0, a successful empty return, not a reported
-// failure.
+// behaviour, so nothing may escape here. What Rust reads back when something is
+// caught is the status core set before calling: see cb_on_js_thread_impl.
 extern "C" void cb_on_js_thread(const uint8_t *args, uint8_t *ret,
                                 const void *udPtr) {
   try {
@@ -598,12 +598,16 @@ namespace {
 //
 // That is the whole of what heap-owning buys. The out_return and
 // RustCallStatus pointers travel *inside* the arg bytes and address the Rust
-// caller's own locals, so a task running after its worker has been released
-// would write a popped frame. The task re-reads `aborted` before it calls
-// into JS and returns without doing so once an abort has released the worker.
+// caller's own locals, so a task must never write them once its worker has
+// returned. `running` keeps that true for an abort from any thread: the task
+// sets it in the critical section where it finds `aborted` unset, and an abort
+// releases only a worker whose task is not running. So a task either has not
+// started, and skips once it sees `aborted`, or is running, and its worker
+// waits for `done`. Both flags are guarded by the module's AbortState mutex.
 struct DispatchSlot {
   std::vector<uint8_t> args;
   std::vector<uint8_t> ret;
+  bool running = false;
   bool done = false;
 };
 
@@ -628,20 +632,16 @@ static void cb_dispatch_impl(UbrnOnJsThreadFn on_js, const uint8_t *args,
 
   // Same guard as cb_on_js_thread, applied before posting: a slotless shape
   // would copy a zero-length buffer and cb_on_js_thread would then index past
-  // the end of argSlots. Returning here leaves ret_size at 0 for the common
-  // out_return case, so Rust reads back FfiDefault::ffi_default() with
-  // call_status.code still 0 — a successful empty return, not a reported
-  // failure.
+  // the end of argSlots. Every return below that does not run the JS function
+  // leaves Rust what cb_on_js_thread_impl's own early return does: an empty
+  // success, or core's unexpected error for a method that hands back a handle.
   if (!shape.slotsValid) {
     return;
   }
 
   // Every trampoline carries the invoker and release valve of the runtime it
   // was built for. Checked, not asserted: release builds define NDEBUG, and the
-  // dereferences below would be null on a worker thread. Returning here leaves
-  // ret_size at 0 for the out_return case, so Rust reads back
-  // FfiDefault::ffi_default() with call_status.code still 0 — a successful
-  // empty return, not a reported failure.
+  // dereferences below would be null on a worker thread.
   const auto &state = ud->abortState;
   if (ud->callInvoker == nullptr || state == nullptr) {
     return;
@@ -707,20 +707,20 @@ static void cb_dispatch_impl(UbrnOnJsThreadFn on_js, const uint8_t *args,
         // slot->args address. Calling into JS now would write a popped stack,
         // so skip it; the flag is read under the mutex abortModule sets it
         // under. Marking done is harmless: nothing waits on it any more.
+        // Otherwise claim the call in the same critical section, so an abort
+        // from here on leaves the worker waiting for this task.
         {
           std::lock_guard<std::mutex> lk(captured->mtx);
           if (captured->aborted) {
             slot->done = true;
             return;
           }
+          slot->running = true;
         }
         // on_js is cb_on_js_thread, already wrapped in its own catch(...)
         // barrier — this try/catch is belt-and-braces. The worker is parked
         // until done is set, so the signal has to happen on every path out of
-        // this task or that worker waits for an abort instead. Returning here
-        // leaves ret_size at 0 for the out_return case, so Rust reads back
-        // FfiDefault::ffi_default() with call_status.code still 0 — a
-        // successful empty return, not a reported failure.
+        // this task or that worker waits for an abort instead.
         try {
           on_js(slot->args.data(),
                 slot->ret.empty() ? nullptr : slot->ret.data(), capturedUd);
@@ -728,6 +728,7 @@ static void cb_dispatch_impl(UbrnOnJsThreadFn on_js, const uint8_t *args,
         }
         {
           std::lock_guard<std::mutex> lk(captured->mtx);
+          slot->running = false;
           slot->done = true;
         }
         // notify_all, not notify_one: this condvar is shared by every
@@ -739,12 +740,19 @@ static void cb_dispatch_impl(UbrnOnJsThreadFn on_js, const uint8_t *args,
 
   {
     std::unique_lock<std::mutex> lk(state->mtx);
-    state->cv.wait(lk, [&] { return slot->done || state->aborted; });
+    state->cv.wait(
+        lk, [&] { return slot->done || (state->aborted && !slot->running); });
     // The completing task fills slot->ret and then publishes done under this
-    // mutex, so a wake on done sees the fill. A wake on aborted races nothing:
-    // abort runs on the thread that drains this invoker, immediately before
-    // the runtime dies, so no queued task ever runs. slot->ret is then still
-    // the zero fill from resize, which is what core's unloading path produces.
+    // mutex, so a wake on done sees the fill. A wake on aborted races nothing,
+    // from whichever thread the abort came: this task had not started, and
+    // when it does it finds `aborted` and skips. A task already running when
+    // the abort landed holds the worker until it sets done; it holds no lock
+    // while it calls JS and sets done on every path, and the JS thread never
+    // waits on a worker, so that wait cannot deadlock. On a wake by abort
+    // slot->ret is still the zero fill from resize, and the status is still
+    // what core set before dispatching, which is what core's unloading path
+    // produces: an empty success, or an unexpected error for a method that
+    // hands back a handle.
     if (shape.retSize > 0 && ret != nullptr) {
       memcpy(ret, slot->ret.data(), shape.retSize);
     }
