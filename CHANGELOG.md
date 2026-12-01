@@ -16,6 +16,7 @@
 - `@ubjs/wasm`: a bytes, record, list or optional argument is no longer lost when a later argument to the same call is big enough to grow wasm memory.
 - `@ubjs/wasm`: a `u32`, `u64` or handle that Rust passes to a callback, and a handle that Rust returns, arrive unsigned, and a callback's 16-bit return no longer overwrites the two bytes after it.
 - `@ubjs/wasm`: when a sync callback calls back into the same Rust function, the outer call no longer reports the inner call's error, or frees it a second time.
+- `@ubjs/wasm`: a crate with an async callback method that returns `u16` or `i16` no longer fails to register.
 
 **Full Changelog**: https://github.com/jhugman/uniffi-bindgen-react-native/compare/0.31.0-8...main
 
