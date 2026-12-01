@@ -30,8 +30,10 @@ crate::conformance::conformance_entry_points!();
 
 // No preload: the host spawns its own Workers, so the generated
 // `uniffiInitAsync` never runs. No `fresh` Worker either: a panic unwinds, so
-// no case needs a new instance, and a second Worker would register the table
-// again on the same process-wide native library.
+// no case needs a new instance. A case's own channel (`openChannel`) is a
+// second Worker on the same process-wide native library, which is safe
+// because it registers no vtable: registering the table is symbol lookup,
+// but a vtable would re-point the trait's one static for every Worker.
 fn run_rung(
     crate_name: &str,
     test_script: &str,
