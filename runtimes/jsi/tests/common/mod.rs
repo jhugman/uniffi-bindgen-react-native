@@ -5,8 +5,10 @@
  */
 //! Shared test helpers: fixture cdylib path and module registration boilerplate.
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 use uniffi_runtime_jsi::{
     ubrn_jsi_register, UbrnCallbackSpec, UbrnFunctionSpec, UbrnJsiModule, UbrnModuleSpec,
@@ -25,8 +27,6 @@ pub const TAG_HANDLE: &str = "Handle";
 pub const TAG_CALLBACK: &str = "Callback";
 
 /// Build the `hello-world` fixture cdylib and return its path.
-///
-/// The build is cached by Cargo — repeated calls within the same test run are fast.
 pub fn fixture_cdylib() -> String {
     fixture_cdylib_for("uniffi-fixture-hello-world", "hello_world")
 }
@@ -35,14 +35,21 @@ pub fn fixture_cdylib() -> String {
 /// the path to its shared library, where `libname` is the `[lib] name` (the dylib
 /// is `lib<libname>.<ext>` on unix, `<libname>.dll` on Windows).
 ///
-/// The build is cached by Cargo — repeated calls within the same test run are fast.
+/// Built once per test process, under a lock: even a build with nothing to do
+/// unlinks and relinks the cdylib in `target/debug`, so a test building while
+/// another opens the library would fail that open with "no such file".
 #[allow(dead_code)]
 pub fn fixture_cdylib_for(pkg: &str, libname: &str) -> String {
-    let status = Command::new(env!("CARGO"))
-        .args(["build", "-p", pkg, "--lib"])
-        .status()
-        .expect("cargo build");
-    assert!(status.success(), "fixture build failed for {pkg}");
+    static BUILT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut built = BUILT.lock().unwrap_or_else(PoisonError::into_inner);
+    if !built.contains(pkg) {
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "-p", pkg, "--lib"])
+            .status()
+            .expect("cargo build");
+        assert!(status.success(), "fixture build failed for {pkg}");
+        built.insert(pkg.to_string());
+    }
     let ext = if cfg!(target_os = "macos") {
         "dylib"
     } else if cfg!(target_os = "windows") {

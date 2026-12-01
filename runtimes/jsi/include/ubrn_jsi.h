@@ -206,26 +206,37 @@ int ubrn_jsi_callback_arg_layout(UbrnJsiModule* m, const char* callback_name,
 
 // --- Futures ------------------------------------------------------------------
 //
-// Core runs an async function's poll loop on the host's JS thread through the
-// host's own scheduler. The host calls the start export with ubrn_jsi_call, hands
-// the returned future to ubrn_jsi_future_drive, and hears back once through
-// on_complete. Neither hook may throw: wrap each body in try { ... } catch (...) {}.
+// Core runs an async function's poll loop, and so its body, on core's
+// `ubrn-player` thread: one per process, shared by every runtime and module.
+// The JS thread starts each future, calling the start export with
+// ubrn_jsi_call, and hands it to ubrn_jsi_future_drive with a host whose
+// schedule is ubrn_jsi_player_thread_schedule. The host hears back once through
+// on_complete, on the player thread, where it copies the result out and pushes
+// a lift onto a UbrnCompletionQueue. The queue calls drain_soon, on the player
+// thread, only when it goes from empty to non-empty, so a burst of completions
+// costs one JS task; the host then calls ubrn_jsi_completion_queue_drain on the
+// JS thread, which lifts the results into JS.
+//
+// No callback the host hands core may throw: schedule, on_complete, drain_soon
+// and each completion-queue task. Wrap each body in try { ... } catch (...) {}.
 
 #define UBRN_FUTURE_COMPLETED 0
 #define UBRN_FUTURE_ABANDONED 1
 
 typedef void (*UbrnFutureTaskFn)(void* task_data);
 
-// Run task(task_data) soon on the JS thread, never before returning: on the JS
-// thread queue it as a microtask; from any other thread post it there. Core calls
-// this from any thread, including inside a poll, so it must not block. Run each
-// task exactly once: a task never run leaves its call unsettled for good.
+// Run task(task_data) soon on the host's thread; for
+// ubrn_jsi_player_thread_schedule, the player thread. Never inline, inside
+// schedule: from another thread the task may start at once. Core calls this
+// from any thread, including inside a poll, so it must not block. Run each task
+// exactly once: a task never run leaves its call unsettled for good.
 typedef void (*UbrnFutureScheduleFn)(UbrnFutureTaskFn task, void* task_data, const void* host_data);
 
-// Reports a finished call, once, from a task on the JS thread. On
-// UBRN_FUTURE_COMPLETED `ret` holds the complete export's return, 8-byte
-// aligned, `ret_len` bytes, valid only during this call: copy it out. The host
-// then owns any RustBuffer in `ret` and the status's error buffer.
+// Reports a finished call, once, on the host's thread: the player thread for
+// ubrn_jsi_player_thread_schedule. On UBRN_FUTURE_COMPLETED `ret` holds the
+// complete export's return, 8-byte aligned, `ret_len` bytes, valid only during
+// this call: copy it out. The host then owns any RustBuffer in `ret` and the
+// status's error buffer.
 // UBRN_FUTURE_ABANDONED means the module went away first; `ret_len` is then 0.
 // `status` points at a RustCallStatus; NULL, like `ret`, when abandoned.
 typedef void (*UbrnFutureCompleteFn)(void* call_data, uint8_t outcome, const void* status,
@@ -246,7 +257,11 @@ typedef struct {
 } UbrnFutureHost;
 
 // Run the poll loop for `rust_future`, already started by calling `start_fn`.
-// Polls once, and never calls on_complete before returning. `host` is copied.
+// Polls nothing before returning: the first poll is a task host.schedule runs.
+// When the host's thread is not the caller's, as with the player thread,
+// on_complete can run there before drive returns, so the bridge must not need
+// call_data after drive unless its on_complete leaves it alive, as one that
+// only queues a lift for the JS thread does. `host` is copied.
 // The call id, never 0; 0 on error, with err_buf written (NUL-terminated,
 // truncated to err_len): a NULL module, start_fn, host or hook, or a start_fn
 // registered without an async function spec. On error nothing is scheduled and
@@ -256,13 +271,48 @@ uint64_t ubrn_jsi_future_drive(UbrnJsiModule* m, const char* start_fn, uint64_t 
                                const UbrnFutureHost* host, void* call_data,
                                char* err_buf, size_t err_len);
 
-// Cancel a call this module is driving, on the JS thread. The loop runs on to
-// complete, which reports the cancellation in its status. Does nothing for a
-// NULL module or a call already reported.
+// Cancel a call this module is driving, by posting a cancel task through the
+// call's own host; safe from any thread. Posted because the host's thread frees
+// the future when the call finishes: a cancel made on another thread could
+// reach a freed handle, while on the host's thread the check and the free cannot
+// interleave. The loop runs on to complete, which reports the cancellation in
+// its status. Does nothing for a NULL module or a call already reported.
 void ubrn_jsi_future_cancel(UbrnJsiModule* m, uint64_t call_id);
 
 // Calls driven and not yet settled, by a report or by disarm. 0 for NULL.
 uint64_t ubrn_jsi_futures_in_flight(UbrnJsiModule* m);
+
+// A UbrnFutureScheduleFn that queues the task at the back of the `ubrn-player`
+// thread's FIFO, starting the thread on first use. It never blocks and never
+// runs the task inline, though the player thread may start it before this
+// returns. `host_data` is ignored: each task's own data says which host it
+// belongs to.
+void ubrn_jsi_player_thread_schedule(UbrnFutureTaskFn task, void* task_data, const void* host_data);
+
+// Asks the host to call ubrn_jsi_completion_queue_drain soon on its JS thread.
+// Called on the thread that pushed, the player thread for on_complete, so it
+// must not block.
+typedef void (*UbrnDrainSoonFn)(const void* user_data);
+
+// A FIFO of (task, task_data) completions for one host's JS thread. Opaque, and
+// never freed: a completion on the player thread may push after its runtime has
+// gone.
+typedef struct UbrnCompletionQueue UbrnCompletionQueue;
+
+// A queue that calls drain_soon(user_data) when it goes from empty to non-empty.
+// Until a drain empties it, later pushes do not ask again, so a host that drops
+// a request never drains this queue again. NULL if drain_soon is NULL.
+UbrnCompletionQueue* ubrn_jsi_completion_queue_new(UbrnDrainSoonFn drain_soon,
+                                                   const void* user_data);
+
+// Queue task(task_data) for the next drain, from any thread. A NULL q or task is
+// a no-op.
+void ubrn_jsi_completion_queue_push(UbrnCompletionQueue* q, UbrnFutureTaskFn task,
+                                    void* task_data);
+
+// Run, in order, every task queued when the drain began, on the JS thread. A
+// task pushed meanwhile asks for a drain of its own. NULL is a no-op.
+void ubrn_jsi_completion_queue_drain(UbrnCompletionQueue* q);
 
 #ifdef __cplusplus
 } // extern "C"

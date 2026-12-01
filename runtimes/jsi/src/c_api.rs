@@ -14,7 +14,9 @@
 //! creation, vtable building, and fn-pointer invocation are exposed via
 //! `ubrn_jsi_make_trampoline` / `ubrn_jsi_make_vtable`. Async functions are
 //! registered as `UbrnAsyncFunctionSpec`s and driven by core's poll loop through
-//! `ubrn_jsi_future_drive`, on a scheduler the shim supplies. Distribution
+//! `ubrn_jsi_future_drive`, on core's `ubrn-player` thread: the shim's host
+//! schedules with `ubrn_jsi_player_thread_schedule`, and its results return to
+//! the JS thread through a `UbrnCompletionQueue`. Distribution
 //! packaging and gen_cpp cutover are out of scope for this runtime layer.
 
 use std::collections::HashMap;
@@ -25,9 +27,10 @@ use std::sync::Arc;
 
 use uniffi_runtime_core::slot;
 use uniffi_runtime_core::{
-    desc_from_name, slot_size_align_for_name, AsyncFunctionDef, CallbackDef, DispatchFn,
-    FfiTypeDesc, FunctionDef, FutureCompleteFn, FutureHost, FutureScheduleFn, IsJsThreadFn, Module,
-    ModuleSpec, OnJsThreadFn, RustBufferSymbols, StructDef, StructField, VTableField,
+    desc_from_name, player_thread_schedule, slot_size_align_for_name, AsyncFunctionDef,
+    CallbackDef, CompletionQueue, DispatchFn, DrainSoonFn, FfiTypeDesc, FunctionDef,
+    FutureCompleteFn, FutureHost, FutureScheduleFn, FutureTaskFn, IsJsThreadFn, Module, ModuleSpec,
+    OnJsThreadFn, RustBufferSymbols, StructDef, StructField, VTableField,
 };
 
 /// Build a slice from a caller-supplied array pointer + length.
@@ -1175,11 +1178,15 @@ pub unsafe extern "C" fn ubrn_jsi_callback_arg_layout(
 
 /// Run the poll loop for `rust_future`, already started by calling `start_fn`.
 ///
-/// Returns the call id, never 0, from [`Module::drive_future`], which polls
-/// once and never calls `on_complete` before returning. Returns 0, with a
-/// message in `err_buf`, for a null module, `start_fn`, `host` or hook, or a
-/// `start_fn` with no async function spec. Nothing is scheduled then, and the
-/// future the shim started is left unpolled and unfreed.
+/// Returns the call id, never 0, from [`Module::drive_future_in_task`], which
+/// polls nothing before returning: the first poll is a task `host.schedule`
+/// runs. When the host's thread is not the caller's, as on the player thread,
+/// `on_complete` can run there before this returns, so the bridge must not
+/// need `call_data` after this returns unless its `on_complete` leaves it
+/// alive, as one that only queues a lift for the JS thread does. Returns 0,
+/// with a message in `err_buf`, for a null module, `start_fn`, `host` or
+/// hook, or a `start_fn` with no async function spec. Nothing is scheduled
+/// then, and the future the shim started is left unpolled and unfreed.
 ///
 /// # Safety
 /// `m` must be null or a valid pointer to a live `UbrnJsiModule` from
@@ -1203,7 +1210,8 @@ pub unsafe extern "C" fn ubrn_jsi_future_drive(
         // SAFETY: per this function's contract, `m` is null or a valid
         // pointer to a live `UbrnJsiModule`.
         let m = unsafe { m.as_ref() }.ok_or("module is null")?;
-        // Borrowed: `drive_future` copies the name into the call it builds.
+        // Borrowed: `drive_future_in_task` copies the name into the call it
+        // builds.
         //
         // SAFETY: per this function's contract, `start_fn` is null or a
         // NUL-terminated C string, satisfying borrowed_cstr's contract.
@@ -1219,7 +1227,7 @@ pub unsafe extern "C" fn ubrn_jsi_future_drive(
             host_data: host.host_data,
         };
         m.module
-            .drive_future(start_fn, rust_future, host, call_data)
+            .drive_future_in_task(start_fn, rust_future, host, call_data)
             .map_err(|e| match e {
                 uniffi_runtime_core::Error::UnknownFunction(name) => {
                     format!("{name} was not registered as an async function")
@@ -1239,19 +1247,23 @@ pub unsafe extern "C" fn ubrn_jsi_future_drive(
     }
 }
 
-/// Cancel a call this module is driving; see [`Module::cancel_future`]. The
+/// Cancel a call this module is driving, by posting a cancel task through
+/// the call's own host; see [`Module::cancel_future_in_task`]. Safe from any
+/// thread. Posted because the host's thread frees the future when the call
+/// finishes: a cancel made on another thread could reach a freed handle,
+/// while on the host's thread the check and the free cannot interleave. The
 /// loop runs on to `complete`, whose status reports the cancellation. A null
 /// module, or a call already reported, is a no-op.
 ///
 /// # Safety
 /// `m` must be null or a valid pointer to a live `UbrnJsiModule` from
-/// [`ubrn_jsi_register`]. Called by the C++ shim, on the JS thread.
+/// [`ubrn_jsi_register`]. Called by the C++ shim.
 #[no_mangle]
 pub unsafe extern "C" fn ubrn_jsi_future_cancel(m: *mut UbrnJsiModule, call_id: u64) {
     // SAFETY: per this function's contract, `m` must be a valid module from
     // `ubrn_jsi_register`, or null (handled by `as_ref` returning `None`).
     if let Some(m) = unsafe { m.as_ref() } {
-        m.module.cancel_future(call_id);
+        m.module.cancel_future_in_task(call_id);
     }
 }
 
@@ -1266,6 +1278,73 @@ pub unsafe extern "C" fn ubrn_jsi_futures_in_flight(m: *mut UbrnJsiModule) -> u6
     // SAFETY: per this function's contract, `m` must be a valid module from
     // `ubrn_jsi_register`, or null (handled by `as_ref` returning `None`).
     unsafe { m.as_ref() }.map_or(0, |m| m.module.futures_in_flight())
+}
+
+/// Queue `task(task_data)` on core's `ubrn-player` thread; see
+/// [`player_thread_schedule`]. A host passes this as its `schedule` to run its
+/// calls' polls and bodies off the JS thread.
+///
+/// Safe and with a non-nullable `task` so that it has exactly the type of
+/// [`FutureScheduleFn`]: only core calls it, through a `UbrnFutureHost`.
+#[no_mangle]
+pub extern "C" fn ubrn_jsi_player_thread_schedule(
+    task: FutureTaskFn,
+    task_data: *mut c_void,
+    host_data: *const c_void,
+) {
+    player_thread_schedule(task, task_data, host_data);
+}
+
+/// Mirror of `ubrn_jsi.h`'s opaque `UbrnCompletionQueue`.
+pub struct UbrnCompletionQueue(CompletionQueue);
+
+/// A completion queue that calls `drain_soon(user_data)` when it goes from
+/// empty to non-empty; see [`CompletionQueue`]. Null if `drain_soon` is
+/// null. Leaked: a completion from the player thread may push after the runtime
+/// that made it has gone, so it is never freed.
+#[no_mangle]
+pub extern "C" fn ubrn_jsi_completion_queue_new(
+    drain_soon: Option<DrainSoonFn>,
+    user_data: *const c_void,
+) -> *mut UbrnCompletionQueue {
+    match drain_soon {
+        Some(drain_soon) => Box::into_raw(Box::new(UbrnCompletionQueue(CompletionQueue::new(
+            drain_soon, user_data,
+        )))),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Queue `task(task_data)` for the next drain, from any thread. A null `q`
+/// or `task` is a no-op.
+///
+/// # Safety
+/// `q` must be null or a pointer from [`ubrn_jsi_completion_queue_new`].
+#[no_mangle]
+pub unsafe extern "C" fn ubrn_jsi_completion_queue_push(
+    q: *mut UbrnCompletionQueue,
+    task: Option<FutureTaskFn>,
+    task_data: *mut c_void,
+) {
+    // SAFETY: per this function's contract, `q` is null or a queue from
+    // `ubrn_jsi_completion_queue_new`, which is never freed.
+    if let (Some(q), Some(task)) = (unsafe { q.as_ref() }, task) {
+        q.0.push(task, task_data);
+    }
+}
+
+/// Run, in order, every task queued when the drain began; the host calls
+/// this on its JS thread after `drain_soon`. A null `q` is a no-op.
+///
+/// # Safety
+/// `q` must be null or a pointer from [`ubrn_jsi_completion_queue_new`].
+#[no_mangle]
+pub unsafe extern "C" fn ubrn_jsi_completion_queue_drain(q: *mut UbrnCompletionQueue) {
+    // SAFETY: per this function's contract, `q` is null or a queue from
+    // `ubrn_jsi_completion_queue_new`, which is never freed.
+    if let Some(q) = unsafe { q.as_ref() } {
+        q.0.drain();
+    }
 }
 
 // --- ABI drift guard ---------------------------------------------------------
@@ -1507,6 +1586,10 @@ const _: () = {
     assert!(
         size_of::<Option<FutureCompleteFn>>() == PTR,
         "FutureCompleteFn is pointer-sized"
+    );
+    assert!(
+        size_of::<Option<DrainSoonFn>>() == PTR,
+        "DrainSoonFn is pointer-sized"
     );
     assert!(
         offset_of!(UbrnFutureHost, schedule) == 0,

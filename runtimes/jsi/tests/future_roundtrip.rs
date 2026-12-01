@@ -13,13 +13,17 @@ use common::{fixture_cdylib_for, TAG_HANDLE, TAG_UINT32};
 use std::collections::VecDeque;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, PoisonError};
+use std::time::Duration;
 
 use uniffi_runtime_core::ffi_c_types::RustCallStatusC;
-use uniffi_runtime_core::{FutureTaskFn, FUTURE_COMPLETED};
+use uniffi_runtime_core::{FutureTaskFn, FUTURE_COMPLETED, PLAYER_THREAD_NAME};
 use uniffi_runtime_jsi::{
-    ubrn_jsi_call, ubrn_jsi_disarm, ubrn_jsi_free, ubrn_jsi_future_cancel, ubrn_jsi_future_drive,
-    ubrn_jsi_futures_in_flight, ubrn_jsi_register, UbrnAsyncFunctionSpec, UbrnFunctionSpec,
+    ubrn_jsi_call, ubrn_jsi_completion_queue_drain, ubrn_jsi_completion_queue_new,
+    ubrn_jsi_completion_queue_push, ubrn_jsi_disarm, ubrn_jsi_free, ubrn_jsi_future_cancel,
+    ubrn_jsi_future_drive, ubrn_jsi_futures_in_flight, ubrn_jsi_player_thread_schedule,
+    ubrn_jsi_register, UbrnAsyncFunctionSpec, UbrnCompletionQueue, UbrnFunctionSpec,
     UbrnFutureHost, UbrnJsiModule, UbrnModuleSpec,
 };
 
@@ -94,6 +98,19 @@ impl FakeHost {
 
     fn completed(&self) -> usize {
         self.completions.lock().unwrap().len()
+    }
+
+    /// Runs the oldest queued task, outside the queue's lock, since it may
+    /// schedule another. False if none was queued.
+    fn run_one(&self) -> bool {
+        let next = self.tasks.lock().unwrap().pop_front();
+        match next {
+            Some((task, data)) => {
+                task(data as *mut c_void);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Runs tasks, including those they queue, until none is left. Each runs
@@ -303,8 +320,15 @@ fn a_future_driven_through_the_c_abi_completes() {
     let handle = start(m, "uniffi_test_fn_future_u32", &[7]);
     let (id, err) = drive(m, "uniffi_test_fn_future_u32", handle, &host.host());
     assert_ne!(id, 0, "drive failed: {err}");
+    assert_eq!(host.queued(), 1, "the first poll is a task");
     assert_eq!(host.completed(), 0, "drive must not complete");
     assert_eq!(in_flight(m), 1);
+    // That task polls and finds the future ready, queuing the finish. Had
+    // drive polled inline, the task queued would be the finish itself, and
+    // this run would complete the call.
+    assert!(host.run_one());
+    assert_eq!(host.completed(), 0, "the first poll ran in a task");
+    assert_eq!(host.queued(), 1);
 
     host.run_all();
     let c = host.only_completion();
@@ -323,10 +347,23 @@ fn cancel_through_the_c_abi_completes_as_cancelled() {
     let handle = start(m, "uniffi_test_fn_future_parked", &[]);
     let (id, err) = drive(m, "uniffi_test_fn_future_parked", handle, &host.host());
     assert_ne!(id, 0, "drive failed: {err}");
+    assert_eq!(host.queued(), 1, "the first poll is a task");
+    host.run_all();
     assert_eq!(host.queued(), 0, "parked until cancelled");
 
     // SAFETY: `m` is a live module.
     unsafe { ubrn_jsi_future_cancel(m, id) };
+    assert_eq!(host.queued(), 1, "the cancel is a task");
+    assert_eq!(host.completed(), 0);
+    // A posted cancel queues the poll that finishes the call; an inline one
+    // would have queued that poll itself, and this run would complete it.
+    assert!(host.run_one());
+    assert_eq!(
+        host.completed(),
+        0,
+        "the cancel was posted, not made inline"
+    );
+    assert_eq!(host.queued(), 1);
     host.run_all();
     let c = host.only_completion();
     assert_eq!(c.outcome, FUTURE_COMPLETED);
@@ -345,6 +382,9 @@ fn disarm_before_a_wake_reports_nothing() {
     let handle = start(m, "uniffi_test_fn_future_parked", &[]);
     let (id, err) = drive(m, "uniffi_test_fn_future_parked", handle, &host.host());
     assert_ne!(id, 0, "drive failed: {err}");
+    // The first poll registers the waker; unpolled, there is nothing to wake.
+    assert!(host.run_one());
+    assert_eq!(host.queued(), 0);
 
     // SAFETY: `m` is a live module.
     unsafe { ubrn_jsi_disarm(m) };
@@ -412,5 +452,181 @@ fn registration_rejects_an_async_function_missing_from_functions() {
     assert!(
         err.contains("uniffi_test_fn_future_yield"),
         "error was {err:?}"
+    );
+}
+
+/// Stands in for the shim on the player thread: `on_complete` runs on the
+/// player thread, copies the result out and queues a lift; the test thread
+/// plays the JS thread by draining when asked. Its hooks run on the player
+/// thread, where a failed assertion or unwrap would abort the whole test
+/// process, so they only record and send.
+struct PlayerShim {
+    queue: AtomicPtr<UbrnCompletionQueue>,
+    completed_on: Mutex<Vec<Option<String>>>,
+    lifted: Mutex<Vec<(Option<String>, Completion)>>,
+    drain_asked: Mutex<mpsc::Sender<()>>,
+}
+
+/// What a lift task receives: the completion `on_complete` copied out.
+struct Lift {
+    shim: &'static PlayerShim,
+    completion: Completion,
+}
+
+fn thread_name() -> Option<String> {
+    std::thread::current().name().map(str::to_string)
+}
+
+extern "C" fn shim_drain_soon(user_data: *const c_void) {
+    // SAFETY: the queue's user_data is a leaked `PlayerShim`.
+    let shim = unsafe { &*(user_data as *const PlayerShim) };
+    let asked = shim
+        .drain_asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let _ = asked.send(());
+}
+
+extern "C" fn shim_lift(task_data: *mut c_void) {
+    // SAFETY: `shim_complete` pushed this as a boxed `Lift`, run once.
+    let lift = unsafe { Box::from_raw(task_data as *mut Lift) };
+    lift.shim
+        .lifted
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((thread_name(), lift.completion));
+}
+
+extern "C" fn shim_complete(
+    call_data: *mut c_void,
+    outcome: u8,
+    status: *const RustCallStatusC,
+    ret: *const u8,
+    ret_len: usize,
+    host_data: *const c_void,
+) {
+    // SAFETY: the host_data is a leaked `PlayerShim`.
+    let shim: &'static PlayerShim = unsafe { &*(host_data as *const PlayerShim) };
+    shim.completed_on
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(thread_name());
+    // SAFETY: a non-null status points at the complete export's status for the
+    // length of this call.
+    let code = unsafe { status.as_ref() }.map_or(-1, |s| s.code);
+    let ret = if ret.is_null() {
+        vec![]
+    } else {
+        // SAFETY: a non-null ret holds ret_len bytes for the length of this call.
+        unsafe { std::slice::from_raw_parts(ret, ret_len) }.to_vec()
+    };
+    let lift = Box::new(Lift {
+        shim,
+        completion: Completion {
+            call_data: call_data as usize,
+            outcome,
+            code,
+            ret,
+        },
+    });
+    // SAFETY: the queue was stored before the call was driven, and is never freed.
+    unsafe {
+        ubrn_jsi_completion_queue_push(
+            shim.queue.load(Ordering::Acquire),
+            Some(shim_lift),
+            Box::into_raw(lift) as *mut c_void,
+        )
+    };
+}
+
+#[test]
+fn a_future_on_the_player_thread_completes_through_the_completion_queue() {
+    let (asked_tx, asked_rx) = mpsc::channel();
+    let shim: &'static PlayerShim = Box::leak(Box::new(PlayerShim {
+        queue: AtomicPtr::new(std::ptr::null_mut()),
+        completed_on: Mutex::default(),
+        lifted: Mutex::default(),
+        drain_asked: Mutex::new(asked_tx),
+    }));
+    let shim_ptr = shim as *const PlayerShim as *const c_void;
+    let queue = ubrn_jsi_completion_queue_new(Some(shim_drain_soon), shim_ptr);
+    assert!(!queue.is_null());
+    shim.queue.store(queue, Ordering::Release);
+    let host = UbrnFutureHost {
+        schedule: Some(ubrn_jsi_player_thread_schedule),
+        on_complete: Some(shim_complete),
+        host_data: shim_ptr,
+    };
+
+    let m = register_all();
+    let handle = start(m, "uniffi_test_fn_future_u32", &[7]);
+    let (id, err) = drive(m, "uniffi_test_fn_future_u32", handle, &host);
+    assert_ne!(id, 0, "drive failed: {err}");
+
+    asked_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the queue asks for a drain");
+    // SAFETY: `queue` came from ubrn_jsi_completion_queue_new.
+    unsafe { ubrn_jsi_completion_queue_drain(queue) };
+
+    let completed_on = shim.completed_on.lock().unwrap().clone();
+    assert_eq!(completed_on, [Some(PLAYER_THREAD_NAME.to_string())]);
+    let mut lifted = shim.lifted.lock().unwrap();
+    assert_eq!(lifted.len(), 1, "exactly one lift");
+    let (lifted_on, c) = lifted.pop().unwrap();
+    assert_eq!(lifted_on, thread_name(), "lifted on the draining thread");
+    assert_eq!(c.call_data, CALL_DATA);
+    assert_eq!(c.outcome, FUTURE_COMPLETED);
+    assert_eq!(c.code, 0);
+    assert_eq!(c.ret, 7u32.to_ne_bytes());
+    assert_eq!(in_flight(m), 0);
+    free(m);
+}
+
+static NULL_TESTS_DRAINS_ASKED: AtomicUsize = AtomicUsize::new(0);
+static NULL_TESTS_TASKS_RUN: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn count_drain_soon(_user_data: *const c_void) {
+    NULL_TESTS_DRAINS_ASKED.fetch_add(1, Ordering::SeqCst);
+}
+
+extern "C" fn count_task(_task_data: *mut c_void) {
+    NULL_TESTS_TASKS_RUN.fetch_add(1, Ordering::SeqCst);
+}
+
+#[test]
+fn completion_queue_new_rejects_a_null_hook() {
+    let queue = ubrn_jsi_completion_queue_new(None, std::ptr::null());
+    assert!(queue.is_null());
+}
+
+#[test]
+fn completion_queue_calls_with_null_are_no_ops() {
+    // SAFETY: a null queue is allowed, and is a no-op.
+    unsafe {
+        ubrn_jsi_completion_queue_push(
+            std::ptr::null_mut(),
+            Some(count_task),
+            std::ptr::null_mut(),
+        );
+        ubrn_jsi_completion_queue_drain(std::ptr::null_mut());
+    }
+
+    let queue = ubrn_jsi_completion_queue_new(Some(count_drain_soon), std::ptr::null());
+    assert!(!queue.is_null());
+    // SAFETY: `queue` came from ubrn_jsi_completion_queue_new.
+    unsafe {
+        ubrn_jsi_completion_queue_push(queue, None, std::ptr::null_mut());
+        ubrn_jsi_completion_queue_drain(queue);
+    }
+    assert_eq!(
+        NULL_TESTS_DRAINS_ASKED.load(Ordering::SeqCst),
+        0,
+        "no drain asked for"
+    );
+    assert_eq!(
+        NULL_TESTS_TASKS_RUN.load(Ordering::SeqCst),
+        0,
+        "nothing ran"
     );
 }
