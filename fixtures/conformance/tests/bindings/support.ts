@@ -17,6 +17,7 @@ import {
   liftAndFree,
   same,
   sameList,
+  THREAD_TRIES,
   utf8,
   waitUntil,
 } from "@/conformance-support";
@@ -202,9 +203,12 @@ export class AsyncTrait {
   private readonly freesThrown: unknown[] = [];
   private readonly clones: bigint[] = [];
 
+  // With `postedFrees`, the frees come from another thread, posted, so `end()`
+  // waits for them.
   constructor(
     private readonly initFn: string,
     methods: (futures: AsyncMethods) => Record<string, unknown>,
+    private readonly postedFrees = false,
   ) {
     this.vtable = {
       ...methods(this.futures),
@@ -244,6 +248,14 @@ export class AsyncTrait {
     return {
       start,
       end: async () => {
+        if (this.postedFrees) {
+          await waitUntil(
+            () =>
+              this.futures.live() === live && this.objects.size() === objects,
+            "frees from the thread",
+            THREAD_TRIES,
+          );
+        }
         await end();
         same(t, this.objects.size(), objects, "callback objects still held");
         same(t, this.futures.live(), live, "foreign futures not freed");
