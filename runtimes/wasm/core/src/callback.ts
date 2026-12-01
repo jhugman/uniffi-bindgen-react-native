@@ -449,6 +449,14 @@ export class CallbackTable {
   // signatures needs two slots, or Rust's `call_indirect` traps.
   private fnSlotCache = new WeakMap<Function, Map<string, number>>();
 
+  // Slots are never reclaimed, so only the cache above bounds the table; this
+  // count is how a leak check sees a cache miss.
+  private slotsGrown = 0;
+
+  trampolineCount(): number {
+    return this.slotsGrown;
+  }
+
   // `regCtx` is the registering crate's tables: a callback's Callback-typed
   // args and struct returns resolve against them, not against whichever
   // crate registered last on a module hosting several.
@@ -505,6 +513,7 @@ export class CallbackTable {
     }
     const slot = table.length;
     table.grow(1);
+    this.slotsGrown++;
     table.set(slot, trampoline as any);
 
     if (!bySig) {

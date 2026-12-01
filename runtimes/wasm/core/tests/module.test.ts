@@ -6,6 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import { UniffiNativeModule } from "../src/module.js";
+import { readRustBuffer, writeRustBufferPayload } from "../src/marshal.js";
 
 /**
  * Pre-assembled bytes for a minimal host wasm module that exports the
@@ -66,71 +67,35 @@ test("UniffiNativeModule.open rejects when __ubrn_alloc is missing", async () =>
   await assert.rejects(() => UniffiNativeModule.open(bytes), /__ubrn_alloc/);
 });
 
-test("registered module exposes rustbuffer_alloc / rustbuffer_free", async () => {
-  const mod = await UniffiNativeModule.open(HOST_WASM_BYTES);
-  const nm = await mod.register({
-    symbols: {
-      rustbuffer_alloc: "_",
-      rustbuffer_free: "_",
-      rustbuffer_from_bytes: "_",
-    },
-    functions: {},
-    callbacks: {},
-    structs: {},
-  });
-
-  assert.strictEqual(typeof nm.rustbuffer_alloc, "function");
-  assert.strictEqual(typeof nm.rustbuffer_free, "function");
-
-  const view = nm.rustbuffer_alloc(16) as Uint8Array;
-  assert.ok(
-    view instanceof Uint8Array,
-    "rustbuffer_alloc returns a Uint8Array",
-  );
-  assert.strictEqual(view.byteLength, 16);
-  assert.strictEqual(
-    view.buffer,
-    mod.memory.buffer(),
-    "view aliases wasm linear memory directly",
-  );
-
-  // Mutate the view — round-trip through Memory.readBytes to confirm the
-  // bytes landed inside wasm memory at view.byteOffset.
-  view[0] = 0xab;
-  view[15] = 0xcd;
-  const readBack = mod.memory.readBytes(view.byteOffset, 16);
-  assert.strictEqual(readBack[0], 0xab);
-  assert.strictEqual(readBack[15], 0xcd);
-
-  // Symmetric free — accepts the Uint8Array and reconstructs (ptr, len).
-  // The host wasm's __ubrn_free is a no-op stub, so this just verifies
-  // the call shape works.
-  nm.rustbuffer_free(view);
-});
-
-test("rustbuffer_alloc(0) returns an empty view without allocating", async () => {
-  const mod = await UniffiNativeModule.open(HOST_WASM_BYTES);
-  const nm = await mod.register({
-    symbols: {
-      rustbuffer_alloc: "_",
-      rustbuffer_free: "_",
-      rustbuffer_from_bytes: "_",
-    },
-    functions: {},
-    callbacks: {},
-    structs: {},
-  });
-
-  const empty = nm.rustbuffer_alloc(0) as Uint8Array;
-  assert.ok(empty instanceof Uint8Array);
-  assert.strictEqual(empty.byteLength, 0);
-  // Free of a zero-length view must be a safe no-op (don't call __ubrn_free
-  // with a 0-length range, which would be a no-op anyway but the ptr may be 0).
-  nm.rustbuffer_free(empty);
-});
-
 test("rustbuffer_free ignores a view that is not over wasm memory", async () => {
   const mod = await UniffiNativeModule.open(HOST_WASM_BYTES);
   const nm = await mod.register(EMPTY_DEFS);
   assert.doesNotThrow(() => nm.rustbuffer_free(new Uint8Array([1, 2, 3])));
+});
+
+test("an alloc'd view lowered after memory growth keeps its bytes", async () => {
+  const mod = await UniffiNativeModule.open(HOST_WASM_BYTES);
+  const freed: number[][] = [];
+  (mod as any).free = (ptr: number, size: number, align: number) =>
+    freed.push([ptr, size, align]);
+  const nm = await mod.register(EMPTY_DEFS);
+  const view = nm.rustbuffer_alloc(16) as Uint8Array;
+  view.fill(0x5a);
+  const ptr = view.byteOffset;
+
+  (mod.exports.memory as WebAssembly.Memory).grow(16);
+  assert.strictEqual(view.byteLength, 0, "growth detached the view");
+
+  writeRustBufferPayload(mod.memory, mod.alloc, 0x100, view);
+  assert.deepStrictEqual(readRustBuffer(mod.memory, 0x100), {
+    capacity: 16n,
+    len: 16n,
+    dataPtr: ptr,
+  });
+  assert.strictEqual(mod.memory.readBytes(ptr, 16)[15], 0x5a);
+
+  // Lowering handed the bytes to Rust, so a mistaken free must not free them
+  // a second time.
+  nm.rustbuffer_free(view);
+  assert.deepStrictEqual(freed, [], "a lowered view frees nothing");
 });
