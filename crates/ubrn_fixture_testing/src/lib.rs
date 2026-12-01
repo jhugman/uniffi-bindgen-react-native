@@ -10,6 +10,7 @@ pub mod typescript;
 pub mod async_electron;
 pub mod async_napi;
 pub mod async_wasm;
+pub mod conformance;
 pub mod jsi;
 pub mod jsi2;
 pub mod napi;
@@ -245,11 +246,16 @@ fn tsconfig_runtimes(flavor: Flavor, rel_root: &Utf8PathBuf) -> String {
 }
 
 /// Run a test script with tsx and experimental WASM module support.
+///
+/// `--expose-gc` is for the runner's own unit tests in `crates/ubrn_ts_tests`,
+/// whose leak checks force a collection, as `__hermesGc` does under the Hermes
+/// test-runner. Conformance rung scripts build their own command.
 pub(crate) fn run_tsx(test_script: &camino::Utf8Path) {
     let tsx = paths::node_modules_bin().join("tsx");
     run_cmd(
         command(&tsx)
             .arg("--experimental-wasm-modules")
+            .arg("--expose-gc")
             .arg(test_script.as_str()),
     );
 }
@@ -263,6 +269,7 @@ pub(crate) fn run_tsx_with_preload(test_script: &camino::Utf8Path, preload: &cam
     run_cmd(
         command(&tsx)
             .arg("--experimental-wasm-modules")
+            .arg("--expose-gc")
             .arg("--import")
             .arg(format!("file://{preload}"))
             .arg(test_script.as_str()),

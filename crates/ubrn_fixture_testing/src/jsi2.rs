@@ -8,7 +8,7 @@ use std::process::Command;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::{metadata, paths, run_cmd, run_cmd_quietly, typescript};
+use crate::{conformance, metadata, paths, run_cmd, run_cmd_quietly, typescript};
 
 /// Run a fixture test under the Jsi2 (generic JSI player) flavor.
 ///
@@ -16,7 +16,74 @@ use crate::{metadata, paths, run_cmd, run_cmd_quietly, typescript};
 pub fn run_test(crate_name: &str, test_script: &str, target_tmpdir: &str) {
     // Serialize with other flavors for this fixture (they share generated/).
     let _lock = crate::lock_fixture();
+    run_cmd(&mut test_runner_command(
+        crate_name,
+        test_script,
+        target_tmpdir,
+        None,
+    ));
+}
 
+/// Run a conformance rung script under the Jsi2 flavor, and check its summary.
+///
+/// Called from `build_conformance_testcases!`-generated `#[test]` functions.
+pub fn run_conformance(crate_name: &str, test_script: &str, target_tmpdir: &str) {
+    conformance::run_filtered(|filter| run_rung(crate_name, test_script, target_tmpdir, filter));
+}
+
+/// As [`run_conformance`], but unfiltered, and returning the failure so a
+/// selftest can expect one.
+pub fn try_run_conformance(
+    crate_name: &str,
+    test_script: &str,
+    target_tmpdir: &str,
+) -> Result<(), String> {
+    run_rung(crate_name, test_script, target_tmpdir, None)
+}
+
+fn run_rung(
+    crate_name: &str,
+    test_script: &str,
+    target_tmpdir: &str,
+    filter: Option<&str>,
+) -> Result<(), String> {
+    let _lock = crate::lock_fixture();
+    let host = jsi2_host(filter);
+    let mut cmd = test_runner_command(crate_name, test_script, target_tmpdir, Some(&host));
+    // A second evaluation would print a second summary.
+    cmd.env("UBRN_TEST_RUNNER_ITERATIONS", "1");
+    conformance::check_conformance_run(&conformance::run_captured(
+        &mut cmd,
+        conformance::conformance_timeout(),
+    )?)
+}
+
+/// The jsi2 `ConformanceHost`: the registered player from the generated
+/// getter, which never runs the generated `initialize()`. A script under the
+/// test-runner reads neither env nor argv, so the filter is written in here.
+/// Its `console.log` is `print`, which flushes each line.
+fn jsi2_host(filter: Option<&str>) -> String {
+    let filter = conformance::filter_literal(filter);
+    format!(
+        r#"import type {{ ConformanceHost }} from "@/conformance";
+import getter from "./conformance-ffi";
+export const host: ConformanceHost = {{
+  flavour: "jsi2", profile: "sync", capabilities: ["threads", "unwind"], filter: {filter},
+  open: async () => getter() as any,
+  log: (line) => {{ console.log(line); }},
+}};
+"#
+    )
+}
+
+/// Build the fixture, generate its bindings, write `host_module` (if any)
+/// beside them, bundle `test_script`, and return the test-runner command.
+fn test_runner_command(
+    crate_name: &str,
+    test_script: &str,
+    target_tmpdir: &str,
+    host_module: Option<&str>,
+) -> Command {
     // Step 0: Bootstrap check (Hermes test-runner + prebuilt player shim).
     paths::assert_jsi2_bootstrap();
 
@@ -41,14 +108,23 @@ pub fn run_test(crate_name: &str, test_script: &str, target_tmpdir: &str) {
     let _ = std::fs::remove_dir_all(&generated);
     let ts_dir = generated.join("ts");
     generate_bindings(&cdylib_path, &lib_name, &ts_dir);
+    // The bundle is compiled with the host in it.
+    if let Some(source) = host_module {
+        conformance::write_host_module(&ts_dir, source);
+    }
 
     // Step 3: Compile + bundle the TypeScript (reuse the JSI bundling path).
     let bundle = typescript::prepare_for_jsi(test_script, &out_dir, Some(&ts_dir));
 
-    // Step 4: Run the test-runner with the prebuilt player shim as the native lib.
-    let shim = paths::jsi_player_shim_lib();
+    // Step 4: The test-runner, with the prebuilt player shim as the native lib.
+    let runner = paths::test_runner_binary();
+    let mut cmd = Command::new(runner.as_str());
+    cmd.arg(bundle.as_str())
+        .arg(paths::jsi_player_shim_lib().as_str());
     let lib_dir = cdylib_path.parent().expect("cdylib has a parent dir");
-    run_test_runner(&bundle, &shim, lib_dir);
+    cmd.env("UBRN_JSI_LIB_DIR", lib_dir.as_str());
+    paths::add_hermes_dll_paths(&mut cmd);
+    cmd
 }
 
 /// Generate player bindings via the CLI with the jsi2 flavor.
@@ -73,14 +149,4 @@ fn generate_bindings(cdylib_path: &Utf8Path, lib_name: &str, ts_dir: &Utf8Path) 
             .arg(ts_dir.as_str())
             .arg(cdylib_path.as_str()),
     );
-}
-
-/// Run the test-runner binary with the JS bundle and the prebuilt player shim.
-fn run_test_runner(bundle: &Utf8Path, shim: &Utf8Path, lib_dir: &Utf8Path) {
-    let runner = paths::test_runner_binary();
-    let mut cmd = Command::new(runner.as_str());
-    cmd.arg(bundle.as_str()).arg(shim.as_str());
-    cmd.env("UBRN_JSI_LIB_DIR", lib_dir.as_str());
-    paths::add_hermes_dll_paths(&mut cmd);
-    run_cmd(&mut cmd);
 }

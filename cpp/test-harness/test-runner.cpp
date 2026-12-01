@@ -305,6 +305,14 @@ static void startParentDeathWatchdog() {
 #endif
 }
 
+// Each iteration evaluates the bundle in a fresh runtime; the second proves a
+// fixture survives a reload. UBRN_TEST_RUNNER_ITERATIONS=1 is for a script
+// that must run exactly once (a conformance rung prints one summary).
+static int iterationCount() {
+  const char *n = std::getenv("UBRN_TEST_RUNNER_ITERATIONS");
+  return n && std::string(n) == "1" ? 1 : 2;
+}
+
 int main(int argc, char **argv) {
   startParentDeathWatchdog();
 
@@ -324,8 +332,8 @@ int main(int argc, char **argv) {
   try {
     auto nativeLibs = loadNativeLibraries(argc, argv);
 
-    // Run the test twice
-    for (int i = 0; i < 2; i++) {
+    const int iterations = iterationCount();
+    for (int i = 0; i < iterations; i++) {
       std::cout << "Running iteration " << (i + 1) << std::endl;
 
       auto runtime = createRuntime();

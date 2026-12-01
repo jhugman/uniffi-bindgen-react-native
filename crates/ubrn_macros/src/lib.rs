@@ -77,7 +77,25 @@ fn sanitize_name(path: &str) -> String {
 /// ```
 #[proc_macro]
 pub fn build_foreign_language_testcases(input: TokenStream) -> TokenStream {
-    build_foreign_language_testcases_impl(input.into())
+    build_script_testcases_impl(input.into(), "run_test")
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Generate `#[test]` functions for conformance rung scripts, grouped by flavor
+/// module, as [`build_foreign_language_testcases!`] does.
+///
+/// ```rust,ignore
+/// ubrn_macros::build_conformance_testcases! {
+///     "tests/bindings/r01_scalars.ts" => [Napi],
+/// }
+/// ```
+///
+/// Each test calls `::ubrn_fixture_testing::<flavor>::run_conformance`, which
+/// checks the script's summary as well as its exit.
+#[proc_macro]
+pub fn build_conformance_testcases(input: TokenStream) -> TokenStream {
+    build_script_testcases_impl(input.into(), "run_conformance")
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }
@@ -115,8 +133,11 @@ fn emit_flavor_modules(
     output
 }
 
-fn build_foreign_language_testcases_impl(input: TokenStream2) -> syn::Result<TokenStream2> {
+/// One `#[test]` per script and flavor, each calling
+/// `::ubrn_fixture_testing::<flavor>::<runner>`.
+fn build_script_testcases_impl(input: TokenStream2, runner: &str) -> syn::Result<TokenStream2> {
     let entries: TestcaseEntries = syn::parse2(input)?;
+    let runner_fn = format_ident!("{}", runner);
 
     // Group tests by flavor so each flavor gets its own module.
     let mut flavor_tests: std::collections::BTreeMap<String, Vec<TokenStream2>> =
@@ -134,7 +155,7 @@ fn build_foreign_language_testcases_impl(input: TokenStream2) -> syn::Result<Tok
             let test_fn = quote! {
                 #[test]
                 fn #test_name() {
-                    ::ubrn_fixture_testing::#runner_mod::run_test(
+                    ::ubrn_fixture_testing::#runner_mod::#runner_fn(
                         std::env!("CARGO_PKG_NAME"),
                         concat!(std::env!("CARGO_MANIFEST_DIR"), "/", #path_str),
                         std::env!("CARGO_TARGET_TMPDIR"),

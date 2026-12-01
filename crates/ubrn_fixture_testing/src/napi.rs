@@ -9,7 +9,7 @@ use std::sync::Once;
 
 use camino::Utf8Path;
 
-use crate::{metadata, paths, run_cmd, run_cmd_quietly};
+use crate::{conformance, metadata, paths, run_cmd, run_cmd_quietly};
 
 static BUILD_NAPI_RUNTIME: Once = Once::new();
 
@@ -19,12 +19,50 @@ static BUILD_NAPI_RUNTIME: Once = Once::new();
 pub fn run_test(crate_name: &str, test_script: &str, _target_tmpdir: &str) {
     // Serialize with other flavors for this fixture (they share generated/).
     let _lock = crate::lock_fixture();
+    let (fixture_dir, _) = build_and_generate(crate_name);
 
+    // Write the fixture tsconfig, so `@generated/*` resolves, then run tsx.
+    let _tsconfig_guard = crate::CleanupFile::new(crate::write_fixture_tsconfig(
+        &fixture_dir,
+        crate::Flavor::Napi,
+    ));
+    run_test_runner(Utf8Path::new(test_script));
+}
+
+/// Run a conformance rung script under the Napi flavor, and check its summary.
+///
+/// Called from `build_conformance_testcases!`-generated `#[test]` functions.
+pub fn run_conformance(crate_name: &str, test_script: &str, _target_tmpdir: &str) {
+    conformance::run_filtered(|filter| run_rung(crate_name, test_script, filter));
+}
+
+/// As [`run_conformance`], but unfiltered, and returning the failure so a
+/// selftest can expect one.
+pub fn try_run_conformance(
+    crate_name: &str,
+    test_script: &str,
+    _target_tmpdir: &str,
+) -> Result<(), String> {
+    run_rung(crate_name, test_script, None)
+}
+
+fn run_rung(crate_name: &str, test_script: &str, filter: Option<&str>) -> Result<(), String> {
+    let _lock = crate::lock_fixture();
+    let (fixture_dir, ts_dir) = build_and_generate(crate_name);
+    conformance::write_host_module(&ts_dir, &napi_host(filter));
+    let _tsconfig_guard = crate::CleanupFile::new(crate::write_fixture_tsconfig(
+        &fixture_dir,
+        crate::Flavor::Napi,
+    ));
+    conformance::run_rung_script(&["--expose-gc"], test_script)
+}
+
+/// Bootstrap, build the fixture and generate its napi bindings afresh.
+/// Returns the fixture's directory and the bindings' `ts` directory.
+fn build_and_generate(crate_name: &str) -> (camino::Utf8PathBuf, camino::Utf8PathBuf) {
     // Step 0: Ensure napi runtime is built, then check bootstrap.
     ensure_napi_runtime_built();
     paths::assert_napi_bootstrap();
-
-    let test_script = Utf8Path::new(test_script);
 
     // Step 1: Build the fixture crate.
     crate::cargo_build(crate_name);
@@ -36,13 +74,26 @@ pub fn run_test(crate_name: &str, test_script: &str, _target_tmpdir: &str) {
     let _ = std::fs::remove_dir_all(&generated_napi);
     let ts_dir = generated_napi.join("ts");
     generate_bindings(&cdylib_path, &ts_dir);
+    (fixture_dir, ts_dir)
+}
 
-    // Step 3: Write fixture tsconfig, then run tsx.
-    let _tsconfig_guard = crate::CleanupFile::new(crate::write_fixture_tsconfig(
-        &fixture_dir,
-        crate::Flavor::Napi,
-    ));
-    run_test_runner(test_script);
+/// The napi `ConformanceHost`: the registered player from the generated
+/// getter, which never runs the generated `initialize()`. The log writes
+/// synchronously, so the last `start:` line names a hang.
+fn napi_host(filter: Option<&str>) -> String {
+    let filter = conformance::filter_literal(filter);
+    format!(
+        r#"import {{ writeSync }} from "node:fs";
+import type {{ ConformanceHost }} from "@/conformance";
+import getter from "./conformance-ffi";
+export const host: ConformanceHost = {{
+  flavour: "napi", profile: "sync", capabilities: ["threads", "unwind"],
+  filter: {filter},
+  open: async () => getter() as any,
+  log: (line) => {{ writeSync(1, line + "\n"); }},
+}};
+"#
+    )
 }
 
 /// Build the N-API runtime in the fixtures' cargo profile, if not already built.
