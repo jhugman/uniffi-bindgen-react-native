@@ -62,6 +62,21 @@ export interface CaseContext {
     name: string,
     ...args: unknown[]
   ): { value: T; status: CallStatus };
+  /**
+   * Calls an async entry as `(...args, status, signal)` and returns at once,
+   * so a case can hold calls in flight. The status is written by the time
+   * `result` settles. On either profile.
+   */
+  startAsync<T = unknown>(
+    name: string,
+    args: unknown[],
+    signal?: AbortSignal,
+  ): { result: Promise<T>; status: CallStatus };
+  callAsync<T = unknown>(
+    name: string,
+    args: unknown[],
+    signal?: AbortSignal,
+  ): Promise<{ value: T; status: CallStatus }>;
   /** Calls `initFn(vtable)` the first time per player and init function. */
   registerOnce(initFn: string, vtable: object): Promise<void>;
   alloc: (n: number) => Uint8Array;
@@ -226,12 +241,10 @@ async function race<T>(
 // Every call to the player goes through here. `called` records the names a
 // case reached, which count for coverage only if the case passes. It is
 // synchronous because `callSync` needs a result before any promise settles.
-function invokeSync(
+function apply(
   player: RegisteredPlayer,
-  profile: Profile,
   name: string,
   args: unknown[],
-  status: CallStatus | undefined,
   called?: Record<string, true>,
 ): any {
   const fn = player[name];
@@ -241,12 +254,53 @@ function invokeSync(
   if (called) {
     called[name] = true;
   }
-  const result = fn.apply(player, status ? args.concat([status]) : args);
+  return fn.apply(player, args);
+}
+
+function invokeSync(
+  player: RegisteredPlayer,
+  profile: Profile,
+  name: string,
+  args: unknown[],
+  status: CallStatus | undefined,
+  called?: Record<string, true>,
+): any {
+  const result = apply(
+    player,
+    name,
+    status ? args.concat([status]) : args,
+    called,
+  );
+  // By now the future is running with nobody to await it.
   if (profile === "sync" && isThenable(result)) {
     result.then(undefined, () => {});
-    throw new Error(`sync function ${name} returned a thenable`);
+    throw new Error(
+      `sync function ${name} returned a thenable (an async entry needs callAsync)`,
+    );
   }
   return result;
+}
+
+// An async entry is a thenable on both profiles. On jsi2 today this is where
+// an async case fails, because its table lists the start export as a plain
+// function.
+function startAsync(
+  player: RegisteredPlayer,
+  name: string,
+  args: unknown[],
+  signal: AbortSignal | undefined,
+  called: Record<string, true>,
+): { result: Promise<any>; status: CallStatus } {
+  const status: CallStatus = { code: 0 };
+  const raw = apply(player, name, args.concat([status, signal]), called);
+  if (!isThenable(raw)) {
+    throw new Error(`async entry ${name} returned no thenable`);
+  }
+  const result = Promise.resolve(raw);
+  // A case that fails before awaiting would otherwise leave a rejection that
+  // node treats as fatal. The caller still sees it through `result`.
+  result.then(undefined, () => {});
+  return { result, status };
 }
 
 async function invoke(
@@ -305,6 +359,12 @@ function context(
       const status: CallStatus = { code: 0 };
       const value = invokeSync(player, profile, name, args, status, called);
       return { value, status };
+    },
+    startAsync: (name: string, args: unknown[], signal?: AbortSignal) =>
+      startAsync(player, name, args, signal, called),
+    async callAsync(name: string, args: unknown[], signal?: AbortSignal) {
+      const started = startAsync(player, name, args, signal, called);
+      return { value: await started.result, status: started.status };
     },
     async registerOnce(initFn: string, vtable: object) {
       let done = registrations.get(player);
