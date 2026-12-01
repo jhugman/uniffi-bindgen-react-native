@@ -243,14 +243,14 @@ The table body is the same text in all three flavors, except that `napi` and `wa
 | - | ------ | ------- | ------ |
 | Runs the poll loop | yes | yes | no |
 | `FfiType` comes from | `@ubjs/node` default export | `@ubjs/core` | `@ubjs/core` |
-| Type check on the literal | none | `satisfies ModuleDefinitions` | `as const` only |
+| Type check on the literal | none | `satisfies ModuleDefinitions` | none |
 | Registered by | `UniffiNativeModule.open(path).register(DEFINITIONS)` in the getter | `registerSync(PLAYER_DEFINITIONS)` from the generated `index.ts` | `globalThis.uniffi.open(path).register(DEFINITIONS)` in the getter |
-| Parsed by | `runtimes/napi/src/register/spec_from_js.rs` | `registerSync` in `runtimes/wasm/core/src/module.ts` | `cpp/jsi-player-shim/shim.cpp`, into a `#[repr(C)]` spec for `runtimes/core` |
+| Parsed by | `runtimes/napi/src/register/spec_from_js.rs` | `registerSync` in `runtimes/wasm/core/src/module.ts` | `runtimes/jsi/cpp/shim.cpp`, into a `#[repr(C)]` spec for `runtimes/core` |
 | Missing `callbacks` or `structs` | tolerated | error | tolerated |
 
 Two of those rows matter when you edit the vocabulary.
 
-`@ubjs/node` ships its `FfiType` factory as plain JavaScript with no declaration file, so a `napi` table is not type-checked at all. A misspelled tag surfaces when `spec_from_js.rs` rejects it at load time. Only `wasm2` catches the mistake at compile time.
+`@ubjs/node` declares its `FfiType` factory in `runtimes/napi/lib.d.ts` as `@ubjs/core`'s, but a `napi` table, like a `jsi2` one, has no `satisfies ModuleDefinitions`. Type-checking catches a misspelled factory member there, not a malformed entry, which surfaces when `spec_from_js.rs` rejects it at load time. Only `wasm2` checks the table's shape at compile time. In all three, the generated file is checked only when `strictTypeChecking` is on; otherwise it carries `@ts-nocheck`.
 
 The `wasm2` runtime treats a `Callback` argument with `outReturn` or `hasRustCallStatus` as unsupported when it appears *inside* a callback. Vtable methods come from the table's `callbacks` map and support both flags; the restriction covers only function pointers Rust passes in, none of which UniFFI generates with either flag today.
 
@@ -271,3 +271,22 @@ The schema has no single source. Each consumer declares it in its own language, 
 ```admonish warning
 Adding a tag means changing all of them: the two factories, the TypeScript union in `@ubjs/core`, the Rust enum, the `napi` parser, the `wasm2` `planArg` and lift switches, the bindgen mapping, and the snapshots. Nothing checks that the set is the same in every place except the fixture tests, which only exercise tags UniFFI emits.
 ```
+
+## The contract
+
+The table says what each export looks like. The conformance suite says what a player must do when generated code calls it. The suite is `fixtures/conformance`: a UniFFI crate whose exports carry their rung in their name, such as `r02_echo_string`, and one script per rung that calls the player directly, below the generated bindings. Each case states its own rule and prints it when it fails, so this page lists the rungs and points at the scripts rather than restating the rules.
+
+| Rung | Title | What it covers | Script |
+| ---- | ----- | -------------- | ------ |
+| 1 | Scalars | The contract version and the checksums; every integer and float tag as argument and return, with 64-bit values as `bigint`; `bool` as `Int8`; `Void`; argument order | [`r01_scalars.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r01_scalars.ts) |
+| 2 | Buffers | `RustBuffer` arguments and returns, and who frees each; views from `rustbuffer_alloc`, including one that outlives a later allocation growing memory; the leak canary | [`r02_buffers.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r02_buffers.ts) |
+| 3 | Errors | An `Err` as status 1 with its error buffer; an internal error as status 2; a panic | [`r03_errors.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r03_errors.ts) |
+| 4 | Handles | A constructor's `bigint` handle; methods and arguments that consume the handle they get; clone and free | [`r04_handles.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r04_handles.ts) |
+
+Each case names the profiles it applies to. The `sync` profile is a player called directly, whose functions without `async` must return their value rather than a thenable; the `async` profile is a channel, whose every function returns a Promise.
+
+A case marked `leakCheck` runs twice, and its second run must leave both the crate's live allocation count and the player's `$uniffiTrampolineCount()`, where it has one, unchanged; `r02.leak-canary` leaks on purpose, to prove the check can see. After an unfiltered run in which no case was todo or not applicable, every export a rung owns must have been called by a passing case.
+
+Rungs 5 to 13, from vtables to closing a channel, follow.
+
+To build a player against the suite, see [Building a player](building-a-player.md).
