@@ -53,3 +53,8 @@ if (MSVC)
     target_compile_definitions(ubrn_jsi_player PRIVATE NOMINMAX)
 endif ()
 target_link_libraries(ubrn_jsi_player ${UBRN_JSI_LIB})
+# The player thread gives each task an autorelease pool, which lives in
+# libobjc; a static archive does not carry the link flags Rust gave it.
+if (APPLE)
+    target_link_libraries(ubrn_jsi_player objc)
+endif ()

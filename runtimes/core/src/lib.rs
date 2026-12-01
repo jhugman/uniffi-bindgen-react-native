@@ -10,6 +10,7 @@
 mod call;
 mod callback;
 mod cif;
+mod completion_queue;
 mod error;
 mod ffi_type;
 mod future;
@@ -17,6 +18,7 @@ mod future_driver;
 mod library;
 mod lifecycle;
 mod module;
+mod player_thread;
 
 pub mod ffi_c_types;
 pub mod slot;
@@ -27,6 +29,7 @@ mod test_support;
 
 pub use call::{return_size, slot_size_align, ArgLayout, PreparedCall, SlotLayout};
 pub use callback::{CallbackFnPtr, DispatchFn, IsJsThreadFn, OnJsThreadFn, VTableField};
+pub use completion_queue::{CompletionQueue, DrainSoonFn};
 pub use error::{Error, Result};
 pub use ffi_type::{desc_from_name, tag_name_of, FfiTypeDesc, ALL_TAG_NAMES};
 pub use future::{AsyncFunctionDef, RUST_FUTURE_CONTINUATION};
@@ -38,4 +41,5 @@ pub use library::LibraryHandle;
 pub use module::{
     slot_size_align_for_name, AbortCallbacksFn, Module, StructFieldLayout, StructLayout,
 };
+pub use player_thread::{player_thread_host, player_thread_schedule, PLAYER_THREAD_NAME};
 pub use spec::{CallbackDef, FunctionDef, ModuleSpec, RustBufferSymbols, StructDef, StructField};

@@ -2358,6 +2358,7 @@ name = "uniffi-runtime-core"
 version = "0.1.0"
 dependencies = [
  "dlopen2",
+ "libc",
  "libffi",
  "libffi-sys",
 ]

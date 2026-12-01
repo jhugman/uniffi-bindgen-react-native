@@ -7,9 +7,11 @@
 //! host's own scheduler.
 //!
 //! A bridge starts the future, hands it to [`Module::drive_future`] with a
-//! [`FutureHost`], and hears back once through `on_complete`. Between those,
-//! core polls, completes and frees the future. The host only supplies a way to
-//! run a task on its thread, so the loop serves any engine.
+//! [`FutureHost`], or to [`Module::drive_future_in_task`] when the host's
+//! thread is not the caller's, and hears back once through `on_complete`.
+//! Between those, core polls, completes and frees the future. The host only
+//! supplies a way to run a task on its thread, so the loop serves any engine,
+//! and any thread: a JS thread, or the player thread.
 //!
 //! UniFFI calls the continuation under the future's scheduler lock, and the
 //! host's thread takes that lock to poll, cancel and free. So the continuation
@@ -33,12 +35,17 @@ use crate::{return_size, slot, AsyncFunctionDef, Error, Module, Result};
 /// [`Module::futures_in_flight`], and never reported to `on_complete`.
 pub type FutureTaskFn = extern "C" fn(task_data: *mut c_void);
 
-/// Runs `task(task_data)` soon on the host's thread, and never before
-/// returning. Core calls it from any thread, including from inside a poll on
-/// the host's thread, so it must not block. Called on the host's thread it
-/// should run the task before anything else the host would run, such as on
-/// its microtask queue; from another thread it posts the task there. Each task
-/// it is given must run exactly once; see [`FutureTaskFn`].
+/// Runs `task(task_data)` soon on the host's thread, after the current task:
+/// a JS host on its microtask queue, the player thread at the back of its FIFO.
+/// Never inline, inside `schedule`; but a host whose thread is not the
+/// caller's may start the task at once, while `schedule` is still returning.
+/// Core calls it from any thread, including from inside a poll on the host's
+/// thread, so it must not block. Each task it is given must run exactly once;
+/// see [`FutureTaskFn`].
+///
+/// A host runs its tasks one at a time, on a single thread. Core relies on
+/// that: a task that checks whether its call has settled cannot then race
+/// the task that frees the call's future.
 ///
 /// It may be called after [`Module::disarm`] or [`Module::unload`] has
 /// returned: a wake from another thread that passed its checks just before
@@ -69,7 +76,9 @@ pub const FUTURE_COMPLETED: u8 = 0;
 /// nothing more in the library for the call.
 pub const FUTURE_ABANDONED: u8 = 1;
 
-/// How core reaches a bridge's thread. `host_data` is passed back to both
+/// How core reaches the thread a bridge's calls are polled on: its JS
+/// thread, or one of its own, such as the player thread
+/// ([`player_thread_host`](crate::player_thread_host)). `host_data` is passed back to both
 /// functions and never read by core.
 ///
 /// Both functions, and whatever `host_data` points at, must outlive every wake
@@ -212,8 +221,9 @@ fn settle(state: &CallState, settlement: Settlement) {
 /// `on_complete` must run on the host's thread and this may not be it. The
 /// first task to run for a call, this one or any already queued, finds the
 /// module unloading and abandons it; the rest find it settled. A call that
-/// `drive_future` adds after this has looked fails its first poll and
-/// schedules its own task, so every call ends up with one.
+/// `drive_future` or `drive_future_in_task` adds after this has looked fails
+/// its first poll, or, in a task, finds the module unloading, and so settles
+/// in its own task. Every call ends up with one.
 ///
 /// Disarm settles each call where it stands, without a report, so a task
 /// still queued for it finds it settled and does nothing.
@@ -333,13 +343,17 @@ impl Module {
     /// Runs the poll loop for `rust_future`, which the bridge has already
     /// started by calling `start_fn`, and returns the call's id.
     ///
-    /// Polls once before returning, and never calls `on_complete` before
-    /// returning: a future that is ready at once still completes in a task
-    /// `host.schedule` runs. Returns `Err(Error::UnknownFunction)`, having
-    /// scheduled nothing, if `start_fn` has no async definition. That leaves
-    /// the future the bridge already started with nothing to poll or free it,
-    /// so a bridge checks [`Module::async_function_def`] before it calls the
-    /// start export.
+    /// Polls once before returning, on the caller's thread, so it is for a
+    /// host whose thread is the caller's. For any other host, such as the
+    /// player thread, use [`Module::drive_future_in_task`].
+    ///
+    /// Never calls `on_complete` before returning: a future that is ready at
+    /// once still completes in a task `host.schedule` runs, and this host runs
+    /// its tasks on the caller's thread, after the current one. Returns
+    /// `Err(Error::UnknownFunction)`, having scheduled nothing, if `start_fn`
+    /// has no async definition. That leaves the future the bridge already
+    /// started with nothing to poll or free it, so a bridge checks
+    /// [`Module::async_function_def`] before it calls the start export.
     ///
     /// Call ids start at 1 and are never reused within the process.
     ///
@@ -361,6 +375,42 @@ impl Module {
         host: FutureHost,
         call_data: *mut c_void,
     ) -> Result<u64> {
+        self.drive(start_fn, rust_future, host, call_data, true)
+    }
+
+    /// Runs the poll loop for `rust_future`, as [`Module::drive_future`] does,
+    /// but polls nothing before returning: the first poll is the call's first
+    /// task. This is the entry for a host whose thread is not the caller's,
+    /// such as [`player_thread_host`](crate::player_thread_host), so that none
+    /// of the body runs on the caller's thread, even for a future that is ready
+    /// at once.
+    ///
+    /// On such a host the call can be polled, finish and be reported while
+    /// this is still returning, so `on_complete` may have run with
+    /// `call_data` before it returns. A bridge must not need `call_data`
+    /// after this returns unless its `on_complete` leaves it alive, as one
+    /// does that only queues work to run later on the caller's thread.
+    ///
+    /// Its errors, its call ids, and what `on_complete` is given, when and on
+    /// which thread, are otherwise as `drive_future` describes.
+    pub fn drive_future_in_task(
+        self: &Arc<Self>,
+        start_fn: &str,
+        rust_future: u64,
+        host: FutureHost,
+        call_data: *mut c_void,
+    ) -> Result<u64> {
+        self.drive(start_fn, rust_future, host, call_data, false)
+    }
+
+    fn drive(
+        self: &Arc<Self>,
+        start_fn: &str,
+        rust_future: u64,
+        host: FutureHost,
+        call_data: *mut c_void,
+        poll_inline: bool,
+    ) -> Result<u64> {
         if self.async_function_def(start_fn).is_none() {
             return Err(Error::UnknownFunction(start_fn.to_string()));
         }
@@ -373,13 +423,21 @@ impl Module {
             host,
             call_data,
             settled: AtomicBool::new(false),
+            // Without an inline poll, this makes the first task poll.
             poll_result: AtomicI8::new(POLL_MAYBE_READY),
         });
+        // Counted and in the table before anything can poll, in this order.
+        // On a host whose thread is not this one, the call can be polled,
+        // finish and settle before `schedule` returns: a call not yet in the
+        // table would lose its continuation's wake and never settle, and one
+        // not yet counted would take `settle`'s decrement below zero.
         self.futures_in_flight.fetch_add(1, Ordering::AcqRel);
         calls().insert(id, Arc::clone(&state));
-        if poll(&state).is_err() {
-            // Settling here would report before returning. The task finds the
-            // module unloading, or fails the same poll, and abandons the call.
+        // Without an inline poll, the first poll is this task. After a failed
+        // inline poll, settling here would report before returning, so the
+        // task finds the module unloading, or fails the same poll, and
+        // abandons the call.
+        if !poll_inline || poll(&state).is_err() {
             schedule(state);
         }
         Ok(id)
@@ -391,21 +449,63 @@ impl Module {
     /// does nothing otherwise. The loop then runs on to `complete`, which
     /// reports the cancellation in its status.
     pub fn cancel_future(&self, call_id: u64) {
-        let Some(state) = lookup(call_id) else {
+        let Some(state) = self.call_in_flight(call_id) else {
             return;
         };
-        if !std::ptr::eq(Arc::as_ptr(&state.module), self) || state.settled.load(Ordering::Acquire)
-        {
-            return;
-        }
         // An unloading module refuses the call; unload or disarm settles it.
         let _ = cancel(&state);
     }
 
-    /// Calls `drive_future` has taken and not yet reported.
+    /// Cancels a call this module is driving, in a task on the call's own
+    /// host. Safe from any thread.
+    ///
+    /// Posted rather than made here because the host's thread frees the
+    /// future when the call finishes. A cancel made on another thread could
+    /// find the call unsettled and then reach a future that thread had freed
+    /// in between; on the host's thread the check and the free cannot
+    /// interleave. Does nothing if the call is settled or not this module's.
+    /// As with [`Module::cancel_future`], the loop then runs on to
+    /// `complete`, which reports the cancellation in its status.
+    pub fn cancel_future_in_task(&self, call_id: u64) {
+        let Some(state) = self.call_in_flight(call_id) else {
+            return;
+        };
+        let host = state.host;
+        (host.schedule)(
+            run_cancel_task,
+            Arc::into_raw(state) as *mut c_void,
+            host.host_data,
+        );
+    }
+
+    /// Calls `drive_future` or `drive_future_in_task` has taken and not yet
+    /// reported.
     pub fn futures_in_flight(&self) -> u64 {
         self.futures_in_flight.load(Ordering::Acquire)
     }
+
+    /// This module's call `call_id`, unless it has settled.
+    fn call_in_flight(&self, call_id: u64) -> Option<Arc<CallState>> {
+        lookup(call_id).filter(|state| {
+            std::ptr::eq(Arc::as_ptr(&state.module), self) && !state.settled.load(Ordering::Acquire)
+        })
+    }
+}
+
+extern "C" fn run_cancel_task(task_data: *mut c_void) {
+    // SAFETY: `task_data` is the `Arc::into_raw` that `cancel_future_in_task`
+    // handed the host, and the host runs each task once.
+    let state = unsafe { Arc::from_raw(task_data as *const CallState) };
+    // The call's finish, which frees the future, may have run since the
+    // cancel was posted, and a cancel on a freed UniFFI future is a
+    // use-after-free. This check is the only guard, and it holds because a
+    // host runs its tasks one at a time on one thread, so `finish` and
+    // `settle` cannot run while it does. On a host that ran tasks on a pool
+    // it could read the call unsettled while `finish` frees the future.
+    if state.settled.load(Ordering::Acquire) || state.module.is_unloading() {
+        return;
+    }
+    let _ = cancel(&state);
 }
 
 fn cancel(state: &CallState) -> Result<()> {
@@ -419,7 +519,7 @@ fn cancel(state: &CallState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
     use std::sync::{Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -589,7 +689,16 @@ mod tests {
     }
 
     fn is_live(m: &Module, handle: u64) -> bool {
-        let mut call = m.prepare_call("uniffi_test_future_is_live").unwrap();
+        probe(m, "uniffi_test_future_is_live", handle)
+    }
+
+    /// Whether test_lib's `cancel` was given `handle` after it was freed.
+    fn cancelled_after_free(m: &Module, handle: u64) -> bool {
+        probe(m, "uniffi_test_future_cancelled_after_free", handle)
+    }
+
+    fn probe(m: &Module, probe_fn: &str, handle: u64) -> bool {
+        let mut call = m.prepare_call(probe_fn).unwrap();
         slot::write_u64(call.arg_slot(0).unwrap(), handle);
         let mut status = RustCallStatusC::default();
         slot::write_pointer(
@@ -617,6 +726,20 @@ mod tests {
         let handle = start(&m, start_fn, args);
         let id = m
             .drive_future(start_fn, handle, host.host(), CALL_DATA as *mut c_void)
+            .expect("drive");
+        (m, host, handle, id)
+    }
+
+    /// As [`drive`], but through `drive_future_in_task`.
+    fn drive_in_task(
+        start_fn: &str,
+        args: &[u32],
+    ) -> (std::sync::Arc<Module>, &'static FakeHost, u64, u64) {
+        let m = test_lib_module();
+        let host = FakeHost::new();
+        let handle = start(&m, start_fn, args);
+        let id = m
+            .drive_future_in_task(start_fn, handle, host.host(), CALL_DATA as *mut c_void)
             .expect("drive");
         (m, host, handle, id)
     }
@@ -847,5 +970,485 @@ mod tests {
             is_live(&probe, handle),
             "free must not be called after unload; the future leaks by design"
         );
+    }
+
+    // --- The first poll, and cancel, in a task ---
+
+    #[test]
+    fn drive_future_in_task_polls_nothing_before_returning() {
+        let (m, host, _, id) = drive_in_task("uniffi_test_fn_future_parked", &[]);
+        assert_eq!(host.queued(), 1, "the first poll is a task");
+        assert_eq!(host.completed(), 0);
+        assert_eq!(m.futures_in_flight(), 1);
+        assert!(host.run_one());
+        assert_eq!(host.queued(), 0, "polled, and parked");
+        m.cancel_future(id);
+        host.run_all();
+
+        // `drive_future` polls the same future inline, so nothing is queued.
+        let (m, host, _, id) = drive("uniffi_test_fn_future_parked", &[]);
+        assert_eq!(host.queued(), 0);
+        m.cancel_future(id);
+        host.run_all();
+    }
+
+    #[test]
+    fn a_ready_future_driven_in_a_task_completes_in_its_second_task() {
+        let (m, host, handle, _) = drive_in_task("uniffi_test_fn_future_u32", &[7]);
+        assert_eq!(host.queued(), 1);
+        assert!(host.run_one());
+        assert_eq!(host.completed(), 0, "the first task only polls");
+        assert_eq!(host.queued(), 1, "the ready poll's continuation is queued");
+        assert!(host.run_one());
+        let c = host.only_completion();
+        assert_eq!(c.call_data, CALL_DATA);
+        assert_eq!(c.outcome, FUTURE_COMPLETED);
+        assert_eq!(c.code, 0);
+        assert_eq!(ret_u32(&c), 7);
+        assert_eq!(m.futures_in_flight(), 0);
+        assert!(!is_live(&m, handle), "the future is freed");
+    }
+
+    #[test]
+    fn cancel_future_in_task_cancels_in_a_task_not_inline() {
+        let (m, host, handle, id) = drive_in_task("uniffi_test_fn_future_parked", &[]);
+        host.run_all();
+        m.cancel_future_in_task(id);
+        assert_eq!(host.queued(), 1, "the cancel is a task");
+        assert_eq!(host.completed(), 0);
+        assert!(is_live(&m, handle));
+        assert!(host.run_one());
+        // That task cancelled, which queued the finish. Had the cancel been
+        // inline, the finish would have been the task just run.
+        assert_eq!(host.completed(), 0, "the cancel ran in a task");
+        assert_eq!(host.queued(), 1, "the cancelled future's finish");
+        host.run_all();
+        let c = host.only_completion();
+        assert_eq!(c.outcome, FUTURE_COMPLETED);
+        assert_eq!(c.code, 3, "CALL_CANCELLED");
+        assert_eq!(m.futures_in_flight(), 0);
+        assert!(!is_live(&m, handle), "the future is freed");
+    }
+
+    #[test]
+    fn cancel_future_in_task_after_completion_schedules_nothing() {
+        let (m, host, handle, id) = drive_in_task("uniffi_test_fn_future_u32", &[7]);
+        host.run_all();
+        assert_eq!(host.completed(), 1);
+        // A late abort: one that lands between the call settling and the
+        // bridge hearing of it.
+        m.cancel_future_in_task(id);
+        assert_eq!(host.queued(), 0);
+        let c = host.only_completion();
+        assert_eq!(c.code, 0);
+        assert_eq!(ret_u32(&c), 7);
+        assert_eq!(m.futures_in_flight(), 0);
+        assert!(!cancelled_after_free(&m, handle));
+    }
+
+    #[test]
+    fn a_cancel_queued_behind_finish_never_reaches_the_freed_future() {
+        let (m, host, handle, id) = drive_in_task("uniffi_test_fn_future_u32", &[7]);
+        assert!(host.run_one(), "the first poll, which queues the finish");
+        m.cancel_future_in_task(id);
+        assert_eq!(host.queued(), 2, "the finish, then the cancel");
+        host.run_all();
+        let c = host.only_completion();
+        assert_eq!(c.code, 0);
+        assert_eq!(ret_u32(&c), 7);
+        assert_eq!(m.futures_in_flight(), 0);
+        assert!(
+            !cancelled_after_free(&m, handle),
+            "the cancel ran after the finish freed the future"
+        );
+    }
+
+    #[test]
+    fn cancel_future_in_task_ignores_another_modules_call() {
+        let (a, host, _, id) = drive_in_task("uniffi_test_fn_future_parked", &[]);
+        host.run_all();
+        let b = test_lib_module();
+        b.cancel_future_in_task(id);
+        assert_eq!(host.queued(), 0);
+        a.cancel_future(id);
+        host.run_all();
+    }
+
+    #[test]
+    fn disarm_with_a_cancel_task_queued_reports_nothing() {
+        let (m, host, _, id) = drive_in_task("uniffi_test_fn_future_parked", &[]);
+        host.run_all();
+        m.cancel_future_in_task(id);
+        assert_eq!(host.queued(), 1);
+        m.disarm().unwrap();
+        host.run_all();
+        assert_eq!(host.completed(), 0);
+        assert_eq!(m.futures_in_flight(), 0);
+    }
+
+    #[test]
+    fn drive_future_in_task_on_an_unloading_module_abandons_in_a_task() {
+        let m = test_lib_module();
+        let host = FakeHost::new();
+        let other = test_lib_module();
+        let handle = start(&other, "uniffi_test_fn_future_parked", &[]);
+        m.unload().unwrap();
+
+        m.drive_future_in_task(
+            "uniffi_test_fn_future_parked",
+            handle,
+            host.host(),
+            CALL_DATA as *mut c_void,
+        )
+        .expect("drive");
+        assert_eq!(host.completed(), 0, "drive_future_in_task must not report");
+        assert_eq!(host.queued(), 1);
+
+        host.run_all();
+        assert_all_abandoned(host, 1);
+        assert_eq!(m.futures_in_flight(), 0);
+    }
+
+    // --- On the player thread ---
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// call_data, outcome, status code (-1 for none), the u32 returned, and
+    /// the name of the thread that reported it.
+    type Record = (usize, u8, i8, u32, String);
+
+    /// An `on_complete` host for calls on the player thread.
+    #[derive(Default)]
+    struct Recorder {
+        done: Mutex<Vec<Record>>,
+        cv: Condvar,
+    }
+
+    /// An `on_complete`'s status code (-1 for none) and u32 return (0 for
+    /// none). Neither asserts nor unwraps, so it is safe on the player thread.
+    fn code_and_u32(status: *const RustCallStatusC, ret: *const u8, ret_len: usize) -> (i8, u32) {
+        // SAFETY: a non-null status is valid for the length of on_complete.
+        let code = unsafe { status.as_ref() }.map_or(-1, |s| s.code);
+        let value = if ret.is_null() || ret_len != size_of::<u32>() {
+            0
+        } else {
+            // SAFETY: a non-null ret holds ret_len bytes for the length of
+            // on_complete.
+            slot::read_u32(unsafe { std::slice::from_raw_parts(ret, ret_len) })
+        };
+        (code, value)
+    }
+
+    /// Runs on the player thread, so it neither asserts nor unwraps: a panic
+    /// there aborts the whole test process.
+    extern "C" fn record_completion(
+        call_data: *mut c_void,
+        outcome: u8,
+        status: *const RustCallStatusC,
+        ret: *const u8,
+        ret_len: usize,
+        host_data: *const c_void,
+    ) {
+        // SAFETY: every host_data these tests pass is a leaked `Recorder`.
+        let recorder = unsafe { &*(host_data as *const Recorder) };
+        let (code, value) = code_and_u32(status, ret, ret_len);
+        let thread = std::thread::current().name().unwrap_or("").to_string();
+        recorder
+            .done
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((call_data as usize, outcome, code, value, thread));
+        recorder.cv.notify_all();
+    }
+
+    impl Recorder {
+        /// Leaked, as a bridge leaks its host state.
+        fn new() -> &'static Recorder {
+            Box::leak(Box::default())
+        }
+
+        fn host(&'static self) -> FutureHost {
+            crate::player_thread_host(record_completion, self as *const Recorder as *const c_void)
+        }
+
+        fn records(&self) -> Vec<Record> {
+            self.done.lock().unwrap().clone()
+        }
+
+        fn recorded(&self) -> usize {
+            self.done.lock().unwrap().len()
+        }
+
+        fn wait_for(&self, n: usize, timeout: Duration) -> bool {
+            let done = self.done.lock().unwrap();
+            let (done, _) = self
+                .cv
+                .wait_timeout_while(done, timeout, |done| done.len() < n)
+                .unwrap();
+            done.len() >= n
+        }
+    }
+
+    /// Starts `start_fn(args)` and drives it on the player thread, reporting to
+    /// `r`. Returns the future's handle and the call's id.
+    fn on_player_thread(
+        m: &Arc<Module>,
+        r: &'static Recorder,
+        start_fn: &str,
+        args: &[u32],
+        call_data: usize,
+    ) -> (u64, u64) {
+        let handle = start(m, start_fn, args);
+        let id = m
+            .drive_future_in_task(start_fn, handle, r.host(), call_data as *mut c_void)
+            .expect("drive");
+        (handle, id)
+    }
+
+    /// Returns once the player thread has run everything queued before this
+    /// call.
+    fn player_thread_barrier() -> bool {
+        extern "C" fn send(data: *mut c_void) {
+            // SAFETY: `data` is the `Box::into_raw` below, and the task runs once.
+            let tx = unsafe { Box::from_raw(data as *mut std::sync::mpsc::Sender<()>) };
+            let _ = tx.send(());
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        crate::player_thread_schedule(
+            send,
+            Box::into_raw(Box::new(tx)) as *mut c_void,
+            std::ptr::null(),
+        );
+        rx.recv_timeout(WAIT).is_ok()
+    }
+
+    #[test]
+    fn calls_on_the_player_thread_complete_once_each_there() {
+        for round in 0..20 {
+            let m = test_lib_module();
+            let r = Recorder::new();
+            let mut expected = HashMap::new();
+            for i in 0..16u32 {
+                let calls = [
+                    ("uniffi_test_fn_future_u32", vec![i], i),
+                    ("uniffi_test_fn_future_from_thread", vec![i, i % 4], i),
+                    ("uniffi_test_fn_future_yield", vec![3], 3),
+                ];
+                for (k, (start_fn, args, value)) in calls.into_iter().enumerate() {
+                    let call_data = i as usize * 3 + k + 1;
+                    on_player_thread(&m, r, start_fn, &args, call_data);
+                    expected.insert(call_data, value);
+                }
+            }
+            assert!(
+                r.wait_for(48, WAIT),
+                "round {round}: {} of 48",
+                r.recorded()
+            );
+            let records = r.records();
+            assert_eq!(records.len(), 48, "round {round}");
+            let mut seen = HashSet::new();
+            for (call_data, outcome, code, value, thread) in records {
+                assert!(seen.insert(call_data), "call {call_data} reported twice");
+                assert_eq!(outcome, FUTURE_COMPLETED);
+                assert_eq!(code, 0);
+                assert_eq!(value, expected[&call_data], "call {call_data}");
+                assert_eq!(thread, crate::PLAYER_THREAD_NAME);
+            }
+            assert_eq!(m.futures_in_flight(), 0);
+        }
+    }
+
+    #[test]
+    fn cancels_on_the_player_complete_as_cancelled_on_the_player_thread() {
+        for round in 0..20 {
+            let m = test_lib_module();
+            let r = Recorder::new();
+            let calls: Vec<(u64, u64)> = (1..=16)
+                .map(|call_data| {
+                    on_player_thread(&m, r, "uniffi_test_fn_future_parked", &[], call_data)
+                })
+                .collect();
+            let ids: Vec<u64> = calls.iter().map(|&(_, id)| id).collect();
+            let canceller = Arc::clone(&m);
+            std::thread::spawn(move || {
+                for id in ids {
+                    canceller.cancel_future_in_task(id);
+                }
+            })
+            .join()
+            .unwrap();
+            assert!(
+                r.wait_for(16, WAIT),
+                "round {round}: {} of 16",
+                r.recorded()
+            );
+            let records = r.records();
+            assert_eq!(records.len(), 16, "round {round}");
+            let mut seen = HashSet::new();
+            for (call_data, outcome, code, _, thread) in records {
+                assert!(seen.insert(call_data), "call {call_data} reported twice");
+                assert_eq!(outcome, FUTURE_COMPLETED);
+                assert_eq!(code, 3, "CALL_CANCELLED");
+                assert_eq!(thread, crate::PLAYER_THREAD_NAME);
+            }
+            assert_eq!(m.futures_in_flight(), 0);
+            for (handle, _) in calls {
+                assert!(!cancelled_after_free(&m, handle), "handle {handle}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_hosts_on_the_player_thread_each_hear_only_their_own_calls() {
+        let m = test_lib_module();
+        let (r1, r2) = (Recorder::new(), Recorder::new());
+        for call_data in 1..=32usize {
+            let r = if call_data % 2 == 1 { r1 } else { r2 };
+            let value = call_data as u32;
+            if call_data % 4 < 2 {
+                on_player_thread(&m, r, "uniffi_test_fn_future_u32", &[value], call_data);
+            } else {
+                let args = [value, value % 3];
+                on_player_thread(&m, r, "uniffi_test_fn_future_from_thread", &args, call_data);
+            }
+        }
+        assert!(r1.wait_for(16, WAIT), "r1: {} of 16", r1.recorded());
+        assert!(r2.wait_for(16, WAIT), "r2: {} of 16", r2.recorded());
+        let (odd, even) = (r1.records(), r2.records());
+        assert_eq!(odd.len(), 16);
+        assert_eq!(even.len(), 16);
+        assert!(odd.iter().all(|rec| rec.0 % 2 == 1), "{odd:?}");
+        assert!(even.iter().all(|rec| rec.0 % 2 == 0), "{even:?}");
+        assert!(odd.iter().chain(&even).all(|rec| rec.3 as usize == rec.0));
+    }
+
+    #[test]
+    fn disarm_racing_the_player_thread_reports_at_most_one_call_after_it_returns() {
+        for round in 0..20usize {
+            let m = test_lib_module();
+            let r = Recorder::new();
+            for call_data in 1..=16usize {
+                let value = call_data as u32;
+                if call_data % 2 == 0 {
+                    on_player_thread(&m, r, "uniffi_test_fn_future_u32", &[value], call_data);
+                } else {
+                    let args = [value, value % 3];
+                    on_player_thread(&m, r, "uniffi_test_fn_future_from_thread", &args, call_data);
+                }
+            }
+            // Let the disarm land while the player thread is busy with the
+            // rest.
+            let k = round % 15 + 1;
+            assert!(
+                r.wait_for(k, WAIT),
+                "round {round}: {} of {k}",
+                r.recorded()
+            );
+            m.disarm().unwrap();
+            let before = r.recorded();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while m.futures_in_flight() != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // `settle` drops the count before it reports, so wait for the
+            // player thread to finish the task it was in, too.
+            assert!(
+                player_thread_barrier(),
+                "round {round}: the player thread is stuck"
+            );
+            let after = r.recorded();
+            assert!(
+                after - before <= 1,
+                "round {round}: {} calls reported after disarm returned",
+                after - before
+            );
+            let mut seen = HashSet::new();
+            for (call_data, outcome, code, value, _) in r.records() {
+                assert!(seen.insert(call_data), "call {call_data} reported twice");
+                match outcome {
+                    FUTURE_COMPLETED => {
+                        assert_eq!(code, 0);
+                        assert_eq!(value as usize, call_data);
+                    }
+                    FUTURE_ABANDONED => {}
+                    other => panic!("call {call_data}: outcome {other}"),
+                }
+            }
+            assert_eq!(m.futures_in_flight(), 0, "round {round}");
+        }
+
+        // The player thread still serves the next module.
+        let m = test_lib_module();
+        let r = Recorder::new();
+        on_player_thread(&m, r, "uniffi_test_fn_future_u32", &[5], 1);
+        assert!(r.wait_for(1, WAIT));
+        assert_eq!(r.records()[0].3, 5);
+    }
+
+    /// A host whose `schedule` runs the task on another thread and waits for
+    /// it, standing in for a player thread that wins the race against `drive`'s
+    /// caller. Core cannot tell it from a fast player thread.
+    struct EagerHost {
+        module: Arc<Module>,
+        /// Status code, the u32 returned, and the module's in-flight count
+        /// as `on_complete` saw it.
+        done: Mutex<Vec<(i8, u32, u64)>>,
+    }
+
+    extern "C" fn eager_schedule(
+        task: FutureTaskFn,
+        task_data: *mut c_void,
+        _host_data: *const c_void,
+    ) {
+        let data = task_data as usize;
+        // A nested schedule nests the same way; test_lib's poll drops its
+        // lock before the continuation, so the nested join cannot deadlock.
+        let _ = std::thread::spawn(move || task(data as *mut c_void)).join();
+    }
+
+    extern "C" fn eager_complete(
+        _call_data: *mut c_void,
+        _outcome: u8,
+        status: *const RustCallStatusC,
+        ret: *const u8,
+        ret_len: usize,
+        host_data: *const c_void,
+    ) {
+        // SAFETY: host_data is the leaked `EagerHost` below.
+        let host = unsafe { &*(host_data as *const EagerHost) };
+        let (code, value) = code_and_u32(status, ret, ret_len);
+        host.done
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((code, value, host.module.futures_in_flight()));
+    }
+
+    #[test]
+    fn a_schedule_that_runs_the_task_before_returning_still_settles_the_call() {
+        let m = test_lib_module();
+        let eager: &'static EagerHost = Box::leak(Box::new(EagerHost {
+            module: Arc::clone(&m),
+            done: Mutex::default(),
+        }));
+        let host = FutureHost {
+            schedule: eager_schedule,
+            on_complete: eager_complete,
+            host_data: eager as *const EagerHost as *const c_void,
+        };
+        let handle = start(&m, "uniffi_test_fn_future_u32", &[7]);
+        m.drive_future_in_task(
+            "uniffi_test_fn_future_u32",
+            handle,
+            host,
+            CALL_DATA as *mut c_void,
+        )
+        .expect("drive");
+        assert_eq!(
+            *eager.done.lock().unwrap(),
+            vec![(0, 7, 0)],
+            "one completion, counted out of flight before it was reported"
+        );
+        assert_eq!(m.futures_in_flight(), 0);
     }
 }

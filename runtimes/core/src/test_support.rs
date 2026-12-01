@@ -131,14 +131,19 @@ pub(crate) fn test_lib_module() -> Arc<Module> {
             has_rust_call_status: true,
         },
     );
-    functions.insert(
-        "uniffi_test_future_is_live".to_string(),
-        FunctionDef {
-            args: vec![Handle],
-            ret: Int8,
-            has_rust_call_status: true,
-        },
-    );
+    for probe in [
+        "uniffi_test_future_is_live",
+        "uniffi_test_future_cancelled_after_free",
+    ] {
+        functions.insert(
+            probe.to_string(),
+            FunctionDef {
+                args: vec![Handle],
+                ret: Int8,
+                has_rust_call_status: true,
+            },
+        );
+    }
     let spec = ModuleSpec {
         rustbuffer_symbols: RustBufferSymbols {
             alloc: "uniffi_test_rustbuffer_alloc".to_string(),
