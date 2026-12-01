@@ -9,7 +9,8 @@
 //! owns them; `harness` holds what the rungs share: the leak counter, and the
 //! live-futures count and gates of the async rungs. Rung 10 wakes futures
 //! and awaits callbacks from Rust threads, so its exports trap if a wasm2
-//! case ever calls them.
+//! case ever calls them. Rung 12's objects are freed by finalizers, so they
+//! count only what is alive. Rung 13 closes channels of its own.
 
 #[cfg(target_arch = "wasm32")]
 extern crate uniffi_runtime_wasm as _;
@@ -25,3 +26,5 @@ mod r05;
 mod r08;
 mod r09;
 mod r10;
+mod r12;
+mod r13;
