@@ -10,4 +10,3 @@ crate-type = ["cdylib"]
 uniffi = { workspace = true, features = ["cli"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }
-async-trait = "0.1"

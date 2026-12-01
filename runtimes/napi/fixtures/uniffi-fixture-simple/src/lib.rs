@@ -32,16 +32,6 @@ pub fn divide(a: f64, b: f64) -> Result<f64, ArithmeticError> {
     }
 }
 
-#[uniffi::export]
-pub async fn async_add(a: u32, b: u32) -> u32 {
-    a + b
-}
-
-#[uniffi::export]
-pub async fn async_greet(name: String) -> String {
-    format!("Hello, {name}!")
-}
-
 #[uniffi::export(callback_interface)]
 pub trait Calculator: Send + Sync {
     fn add(&self, a: u32, b: u32) -> u32;
@@ -55,15 +45,4 @@ pub async fn use_calculator_from_thread(calc: Box<dyn Calculator>, a: u32, b: u3
         let _ = tx.send(result);
     });
     rx.await.unwrap()
-}
-
-#[uniffi::export(with_foreign)]
-#[async_trait::async_trait]
-pub trait AsyncFetcher: Send + Sync {
-    async fn fetch(&self, input: String) -> String;
-}
-
-#[uniffi::export]
-pub async fn use_async_fetcher(fetcher: std::sync::Arc<dyn AsyncFetcher>, input: String) -> String {
-    fetcher.fetch(input).await
 }

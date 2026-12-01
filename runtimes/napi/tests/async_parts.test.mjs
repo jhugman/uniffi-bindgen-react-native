@@ -7,6 +7,11 @@
 //
 // This imports index.js, not lib.js, so `register` is the native one: lib.js composes these
 // parts into one entry per async function.
+//
+// These are registration's internals: the exports `register` adds, a hand-written table and
+// its errors, and an async result passed back as an argument, which generated code never
+// does. What an async entry resolves with, an empty RustBuffer included, is the conformance
+// suite's rung 8, in fixtures/conformance.
 import { test } from "node:test";
 import assert from "node:assert";
 import native from "../index.js";
@@ -92,15 +97,6 @@ test("a complete the table also lists still hands back a copy", async () => {
   listed.rustbuffer_free(v);
   assert.strictEqual(liveBuffers(), before);
   assert.strictEqual(v[15], 15);
-  assert.strictEqual(liveFutures(), 0);
-});
-
-test("an empty RustBuffer result is an empty copy", async () => {
-  const before = liveBuffers();
-  const v = await completeBuffer(nm.uniffi_test_fn_future_buffer(0));
-  assert.strictEqual(v.byteLength, 0);
-  nm.rustbuffer_free(v);
-  assert.strictEqual(liveBuffers(), before);
   assert.strictEqual(liveFutures(), 0);
 });
 

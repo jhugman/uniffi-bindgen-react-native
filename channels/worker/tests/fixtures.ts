@@ -70,7 +70,6 @@ export const DEFS = {
     },
     sleep: asyncDef([FfiType.UInt32], FfiType.UInt32),
     sleep_bytes: asyncDef([], FfiType.RustBuffer),
-    sleep_fail: asyncDef([], FfiType.Void),
     sleep_boom: asyncDef([], FfiType.Void),
     sleep_unawaited: asyncDef([], FfiType.UInt32),
   },
@@ -233,15 +232,6 @@ export function fakePlayer() {
           const view = new Uint8Array([4, 5]);
           state.freed.push(view);
           resolve(view.slice());
-        }, 1),
-      ),
-    // A panic, as `complete` reports it: code 2 and the message in errorBuf.
-    sleep_fail: (status: { code: number; errorBuf?: Uint8Array }) =>
-      new Promise((resolve) =>
-        setTimeout(() => {
-          status.code = 2;
-          status.errorBuf = new Uint8Array([112, 97, 110, 105, 99]); // "panic"
-          resolve(undefined);
         }, 1),
       ),
     sleep_boom: () => Promise.reject(new RangeError("boom")),
