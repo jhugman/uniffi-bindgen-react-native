@@ -7,8 +7,12 @@
 #[cfg(target_arch = "wasm32")]
 extern crate uniffi_runtime_wasm as _;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, Waker};
 
 // ---------------------------------------------------------------------------
 // String / bytes / array roundtrips (original suite)
@@ -242,6 +246,51 @@ pub async fn get_string_array_async(repeats: u32, s: String) -> Vec<String> {
 #[uniffi::export]
 pub async fn take_string_array_async(strings: Vec<String>) {
     let _ = strings;
+}
+
+// ---------------------------------------------------------------------------
+// Async — woken from another thread
+// ---------------------------------------------------------------------------
+
+/// Pending on its first poll and ready on its second, so each call pays for a
+/// wake from another thread and the poll that follows it. Every call shares one
+/// persistent waker thread, so the figure is the wake path, not thread creation.
+/// It compiles on wasm32, which has no threads, but is never called there.
+#[uniffi::export]
+pub async fn woken_async() -> u32 {
+    WokenFromAnotherThread { sent: false }.await;
+    1
+}
+
+struct WokenFromAnotherThread {
+    sent: bool,
+}
+
+impl Future for WokenFromAnotherThread {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.sent {
+            return Poll::Ready(());
+        }
+        self.sent = true;
+        waker_thread()
+            .send(cx.waker().clone())
+            .expect("bench-waker is never joined");
+        Poll::Pending
+    }
+}
+
+fn waker_thread() -> &'static Sender<Waker> {
+    static WAKER: OnceLock<Sender<Waker>> = OnceLock::new();
+    WAKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Waker>();
+        std::thread::Builder::new()
+            .name("bench-waker".into())
+            .spawn(move || rx.into_iter().for_each(Waker::wake))
+            .expect("spawn bench-waker");
+        tx
+    })
 }
 
 // ---------------------------------------------------------------------------
