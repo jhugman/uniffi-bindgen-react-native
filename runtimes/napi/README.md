@@ -127,7 +127,7 @@ npm install
 npm run build
 
 # Build the test libraries, then run the tests under Node and under Electron
-cargo build -p uniffi-napi-test-lib -p uniffi-fixture-simple -p uniffi-example-arithmetic
+cargo build -p uniffi-napi-test-lib -p uniffi-fixture-simple
 npm test
 npm run test:electron
 ```

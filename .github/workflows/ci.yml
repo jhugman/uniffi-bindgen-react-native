@@ -206,9 +206,6 @@ jobs:
           cargo build -p uniffi-napi-test-lib
           cargo build -p uniffi-fixture-simple
 
-      - name: Build arithmetic example
-        run: cargo build -p uniffi-example-arithmetic
-
       - name: Run runtime tests
         run: cd runtimes/napi && npm test
 

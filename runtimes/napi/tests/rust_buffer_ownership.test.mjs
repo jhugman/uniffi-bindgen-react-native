@@ -3,18 +3,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
-// Ownership accounting for RustBuffers crossing the FFI boundary.
+// Ownership accounting for RustBuffers a hand-written caller misuses, and the alias-or-copy
+// mode those cases depend on. The ordinary paths, where codegen lowers arguments and frees
+// returns, are rung 2 of the conformance suite in `fixtures/conformance`, which runs napi
+// under Node only. Under Electron the player copies views rather than aliasing them, so the
+// last few tests repeat rung 2 and 3's ordinary paths there, and only there.
 //
-// These tests assert that every allocation the library makes is eventually released. They
-// read the fixture's exact live-allocation counters rather than sampling RSS: V8 moves its
-// own heap reservation by megabytes, which would swamp a few hundred leaked bytes per call
+// These read the fixture's exact live-allocation counters rather than sampling RSS: V8 moves
+// its own heap reservation by megabytes, which would swamp a few hundred leaked bytes per call
 // and make the test both slow and flaky.
-//
-// The regression they guard is a leak in the *argument* lowering path. Codegen lowers a
-// RustBuffer argument by calling `rustbuffer_alloc(n)`, filling the returned view in place,
-// and passing that view as the argument. If the runtime converts that view by copying it into
-// a second buffer, the first one is orphaned: codegen never frees a lowered argument, and the
-// view carries a no-op finalizer. One whole payload then leaks per call.
 import { test } from "node:test";
 import assert from "node:assert";
 import lib from "../lib.js";
@@ -36,14 +33,9 @@ const FUNCTIONS = {
     ret: FfiType.RustBuffer,
     hasRustCallStatus: true,
   },
-  uniffi_test_fn_buffer_len: {
-    args: [FfiType.RustBuffer],
-    ret: FfiType.UInt32,
-    hasRustCallStatus: true,
-  },
-  uniffi_test_fn_concat_buffers: {
-    args: [FfiType.RustBuffer, FfiType.RustBuffer],
-    ret: FfiType.RustBuffer,
+  uniffi_test_fn_error: {
+    args: [],
+    ret: FfiType.Int32,
     hasRustCallStatus: true,
   },
   uniffi_test_live_buffer_count: {
@@ -76,110 +68,6 @@ function openModule() {
 // an exact equality rather than a threshold.
 const ITERATIONS = 64;
 const PAYLOAD_SIZE = 1024;
-
-test("lowered argument buffer is released (rustbuffer_alloc view as argument)", () => {
-  const { nm, live } = openModule();
-  const before = live();
-
-  for (let i = 0; i < ITERATIONS; i++) {
-    // Exactly what codegen does: allocate through the library, fill in place, pass the view.
-    const view = nm.rustbuffer_alloc(PAYLOAD_SIZE);
-    view.fill(i & 0xff);
-    const status = { code: 0 };
-    const result = nm.uniffi_test_fn_echo_buffer(view, status);
-    assert.strictEqual(status.code, 0);
-    assert.strictEqual(result.byteLength, PAYLOAD_SIZE);
-    // Codegen's `finally` frees the returned buffer. It never frees the argument.
-    nm.rustbuffer_free(result);
-  }
-
-  const after = live();
-  assert.strictEqual(
-    after.count,
-    before.count,
-    `leaked ${after.count - before.count} buffers over ${ITERATIONS} calls`,
-  );
-  assert.strictEqual(
-    after.bytes,
-    before.bytes,
-    `leaked ${after.bytes - before.bytes} bytes over ${ITERATIONS} calls`,
-  );
-});
-
-test("lowered argument buffer is released for a scalar-returning call", () => {
-  // Isolates the argument direction: the return is a scalar, not a buffer, so any growth in
-  // live allocations must come from the argument.
-  const { nm, live } = openModule();
-  const before = live();
-
-  for (let i = 0; i < ITERATIONS; i++) {
-    const view = nm.rustbuffer_alloc(PAYLOAD_SIZE);
-    const status = { code: 0 };
-    const len = nm.uniffi_test_fn_buffer_len(view, status);
-    assert.strictEqual(status.code, 0);
-    // `rustbuffer_alloc` reports len 0; the library sees the capacity as the length.
-    assert.strictEqual(typeof len, "number");
-  }
-
-  const after = live();
-  assert.strictEqual(after.count, before.count);
-  assert.strictEqual(after.bytes, before.bytes);
-});
-
-test("both lowered argument buffers are released for a two-argument call", () => {
-  const { nm, live } = openModule();
-  const before = live();
-
-  for (let i = 0; i < ITERATIONS; i++) {
-    const a = nm.rustbuffer_alloc(PAYLOAD_SIZE);
-    const b = nm.rustbuffer_alloc(PAYLOAD_SIZE);
-    const status = { code: 0 };
-    const result = nm.uniffi_test_fn_concat_buffers(a, b, status);
-    assert.strictEqual(status.code, 0);
-    nm.rustbuffer_free(result);
-  }
-
-  const after = live();
-  assert.strictEqual(after.count, before.count);
-  assert.strictEqual(after.bytes, before.bytes);
-});
-
-test("plain JS Uint8Array argument is copied, not adopted", () => {
-  // A V8-owned array is not the library's to take. The runtime must copy it, and the copy
-  // must be released. Adopting it would hand the library a pointer into the V8 heap.
-  const { nm, live } = openModule();
-  const before = live();
-
-  for (let i = 0; i < ITERATIONS; i++) {
-    const input = new Uint8Array(PAYLOAD_SIZE);
-    input.fill(i & 0xff);
-    const status = { code: 0 };
-    const result = nm.uniffi_test_fn_echo_buffer(input, status);
-    assert.strictEqual(status.code, 0);
-    // The echo must still be correct, which it would not be if the bytes were not copied.
-    assert.strictEqual(result[0], i & 0xff);
-    assert.strictEqual(result[PAYLOAD_SIZE - 1], i & 0xff);
-    nm.rustbuffer_free(result);
-  }
-
-  const after = live();
-  assert.strictEqual(after.count, before.count);
-  assert.strictEqual(after.bytes, before.bytes);
-});
-
-test("alloc/free round-trip without an FFI call is balanced", () => {
-  const { nm, live } = openModule();
-  const before = live();
-
-  for (let i = 0; i < ITERATIONS; i++) {
-    const view = nm.rustbuffer_alloc(PAYLOAD_SIZE);
-    nm.rustbuffer_free(view);
-  }
-
-  const after = live();
-  assert.strictEqual(after.count, before.count);
-  assert.strictEqual(after.bytes, before.bytes);
-});
 
 test("freeing an already-adopted argument view does not double free", () => {
   // Defensive: codegen does not free lowered arguments today, but a caller that does must not
@@ -270,7 +158,34 @@ test(
   },
 );
 
-test("empty rustbuffer_alloc view is accounted for", () => {
+// No conformance flavour runs napi's copy mode, so these pin rungs 2 and 3's ordinary paths
+// there. Under Node, the rungs already cover them.
+const COPY_MODE_ONLY = {
+  skip: process.versions.electron ? false : "copy mode only, under Electron",
+};
+
+test("a lowered rustbuffer_alloc view is released", COPY_MODE_ONLY, () => {
+  const { nm, live } = openModule();
+  const before = live();
+
+  for (let i = 0; i < ITERATIONS; i++) {
+    // Exactly what codegen does: allocate through the library, fill in place, pass the view.
+    const view = nm.rustbuffer_alloc(PAYLOAD_SIZE);
+    view.fill(i & 0xff);
+    const status = { code: 0 };
+    const result = nm.uniffi_test_fn_echo_buffer(view, status);
+    assert.strictEqual(status.code, 0);
+    assert.strictEqual(result.byteLength, PAYLOAD_SIZE);
+    // Codegen's `finally` frees the returned buffer. It never frees the argument.
+    nm.rustbuffer_free(result);
+  }
+
+  const after = live();
+  assert.strictEqual(after.count, before.count);
+  assert.strictEqual(after.bytes, before.bytes);
+});
+
+test("an empty rustbuffer_alloc view is accounted for", COPY_MODE_ONLY, () => {
   const { nm, live } = openModule();
   const before = live();
 
@@ -282,3 +197,43 @@ test("empty rustbuffer_alloc view is accounted for", () => {
   assert.strictEqual(after.count, before.count);
   assert.strictEqual(after.bytes, before.bytes);
 });
+
+test("a 1 MiB buffer round-trips", COPY_MODE_ONLY, () => {
+  const { nm, live } = openModule();
+  const before = live();
+
+  const input = new Uint8Array(1024 * 1024);
+  for (let i = 0; i < input.length; i++) input[i] = i & 0xff;
+  const status = { code: 0 };
+  const result = nm.uniffi_test_fn_echo_buffer(input, status);
+  assert.strictEqual(status.code, 0);
+  assert.deepStrictEqual(result, input);
+  nm.rustbuffer_free(result);
+
+  const after = live();
+  assert.strictEqual(after.count, before.count);
+  assert.strictEqual(after.bytes, before.bytes);
+});
+
+test(
+  "a status 2 writes its errorBuf back, and releases Rust's buffer",
+  COPY_MODE_ONLY,
+  () => {
+    const { nm, live } = openModule();
+    const before = live();
+
+    const status = { code: 0 };
+    nm.uniffi_test_fn_error(status);
+    assert.strictEqual(status.code, 2); // CALL_UNEXPECTED_ERROR
+    assert.ok(status.errorBuf instanceof Uint8Array);
+    assert.strictEqual(
+      new TextDecoder().decode(status.errorBuf),
+      "something went wrong",
+    );
+    // The errorBuf is the player's copy, so there is nothing for the caller to free.
+
+    const after = live();
+    assert.strictEqual(after.count, before.count);
+    assert.strictEqual(after.bytes, before.bytes);
+  },
+);
