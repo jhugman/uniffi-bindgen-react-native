@@ -7,6 +7,7 @@
 // Names and byte helpers this crate's rung scripts share. The scripts talk to
 // the player directly, below the generated bindings, so they spell out the FFI
 // names and the RustBuffer layouts themselves.
+import type { CaseContext } from "@/conformance";
 import { fromUtf8 } from "@/conformance-support";
 
 export * from "@/conformance-support";
@@ -18,12 +19,25 @@ export function fn(name: string): string {
   return `${NS}_fn_func_${name}`;
 }
 
+export function cloneFn(obj: string): string {
+  return `${NS}_fn_clone_${obj.toLowerCase()}`;
+}
+
+export function freeFn(obj: string): string {
+  return `${NS}_fn_free_${obj.toLowerCase()}`;
+}
+
 /** The init function that registers a trait's vtable with Rust. */
 export function initVtableFn(trait: string): string {
   return `${NS}_fn_init_callback_vtable_${trait.toLowerCase()}`;
 }
 
 export const LEAK_COUNTER = fn("harness_live_allocations");
+
+/** The jobs the crate spawned and has not yet joined. */
+export function liveThreads(t: CaseContext): Promise<number> {
+  return t.call<number>(fn("harness_live_threads"));
+}
 
 /**
  * Lifts an `R06Error`: a big-endian i32 variant, 1-based, then a u32 for

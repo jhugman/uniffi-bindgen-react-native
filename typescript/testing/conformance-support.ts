@@ -99,6 +99,16 @@ export function sameList(
   }
 }
 
+// A bare `sort` orders bigints as strings.
+export function sorted(list: bigint[]): bigint[] {
+  return list.slice().sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/** A status's `errorBuf` as plain numbers, for `assertEqual`. */
+export function bytesOf(view: Uint8Array | undefined): number[] | undefined {
+  return view && Array.prototype.slice.call(view);
+}
+
 export function show(v: unknown): string {
   return Object.is(v, -0) ? "-0" : String(v);
 }
@@ -263,14 +273,120 @@ export function futureFail(
 export async function waitUntil(
   check: () => boolean | Promise<boolean>,
   what: string,
+  tries = 200,
 ): Promise<void> {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < tries; i++) {
     if (await check()) {
       return;
     }
     await new Promise<void>((resolve) => setTimeout(resolve, 1));
   }
   throw new Error(`waited too long for ${what}`);
+}
+
+// A debug Hermes has run about 37 times slower than release, and a thread may
+// make many rendezvous with the JS thread before it finishes.
+export const THREAD_TRIES = 1000;
+
+/** The exports a rung's job table answers through. */
+export interface ThreadJob {
+  finished: string;
+  join: string;
+}
+
+// A thread's callbacks need the JS thread, so a join that waited on a thread
+// still calling back would block the JS thread with no timer able to fire.
+// So this joins only once `finished` says so.
+export async function awaitThread<T = unknown>(
+  t: CaseContext,
+  names: ThreadJob,
+  job: number,
+  what: string,
+): Promise<{ value: T; status: CallStatus }> {
+  await waitUntil(
+    async () => (await t.call<number>(names.finished, job)) === 1,
+    what,
+    THREAD_TRIES,
+  );
+  return t.callStatus<T>(names.join, job);
+}
+
+/** Joins a finished job, checks its status, then lifts and frees its string. */
+export async function joined(
+  t: CaseContext,
+  names: ThreadJob,
+  job: number,
+  what: string,
+): Promise<string> {
+  const { value, status } = await awaitThread<Uint8Array>(t, names, job, what);
+  // A job that panicked says so in its error buffer.
+  const why = status.errorBuf ? `: ${fromUtf8(status.errorBuf)}` : "";
+  t.assert.assertTrue(
+    status.code === 0,
+    () => `${what}: status: expected 0, got ${status.code}${why}`,
+  );
+  return liftAndFree(t, value, fromUtf8);
+}
+
+function finishedNow(
+  t: CaseContext,
+  names: ThreadJob,
+  job: number,
+  what: string,
+): boolean {
+  const { value, status } = t.callSync<number>(names.finished, job);
+  if (status.code !== 0) {
+    throw new Error(`${what}: ${names.finished}: status ${status.code}`);
+  }
+  return value === 1;
+}
+
+// A player that waits for JS to run a posted callback can't finish while JS
+// spins, so a case calls this only once its thread makes no more blocking
+// callbacks. The async profile's page holds no thread to spin on.
+export function spinUntilFinished(
+  t: CaseContext,
+  names: ThreadJob,
+  job: number,
+  what: string,
+  ms = 2000,
+): void {
+  if (t.profile !== "sync") {
+    return;
+  }
+  const deadline = Date.now() + ms;
+  while (!finishedNow(t, names, job, what)) {
+    if (Date.now() > deadline) {
+      throw new Error(
+        `${what}: the thread did not finish without the JS thread`,
+      );
+    }
+  }
+}
+
+// A blocking callback must wait for a JS turn, so while JS never yields, a
+// correct player's thread stays parked and no call arrives. It catches a
+// player that gives up waiting only if the thread then finishes, or
+// `observed()` changes, within `ms`; a case whose thread needs many timeouts
+// before either shows relies on its later checks.
+export function holdParked(
+  t: CaseContext,
+  names: ThreadJob,
+  job: number,
+  observed: () => number,
+  what: string,
+  ms = 100,
+): void {
+  if (t.profile !== "sync") {
+    return;
+  }
+  const before = observed();
+  const deadline = Date.now() + ms;
+  do {
+    if (finishedNow(t, names, job, what) || observed() !== before) {
+      throw new Error(`${what}: the thread ran without the JS thread`);
+    }
+  } while (Date.now() < deadline);
 }
 
 /** First in, first out, whether `put` or `next` comes first. */

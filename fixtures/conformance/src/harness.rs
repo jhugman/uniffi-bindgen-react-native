@@ -20,6 +20,13 @@ pub fn harness_live_allocations() -> i32 {
     conformance_alloc::live_allocations()
 }
 
+/// The jobs this crate spawned and has not yet joined. A plain atomic load,
+/// so it is safe on wasm2, where spawning a thread traps.
+#[uniffi::export]
+pub fn harness_live_threads() -> u32 {
+    conformance_alloc::live_threads()
+}
+
 // Kept reachable rather than `mem::forget`-ten: the wasm32 build is
 // `--release`, and the optimiser may remove an allocation nothing uses, and
 // the count with it. `GlobalAlloc`'s docs say not to rely on an allocation

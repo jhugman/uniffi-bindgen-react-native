@@ -12,6 +12,7 @@ import { defineCase, runRung } from "@/conformance";
 import type { AsyncCall } from "@/conformance-support";
 import {
   allocated,
+  bytesOf,
   futureFail,
   futureOk,
   same,
@@ -58,10 +59,6 @@ function firstWrongByte(got: Uint8Array, seed: number): number {
 /** An `R08Error::Rejected { code }`, as Rust and a callback lower it. */
 function rejected(code: number): number[] {
   return [0, 0, 0, 1, 0, 0, 0, code];
-}
-
-function bytesOf(view: Uint8Array | undefined): number[] | undefined {
-  return view && Array.prototype.slice.call(view);
 }
 
 defineCase({
