@@ -5,7 +5,6 @@
  */
 // To run:
 //   cargo test -p uniffi-fixture-async-calls -- napi::test_async_timing
-//   cargo test -p uniffi-fixture-async-calls -- jsi2::test_async_timing
 //   cargo test -p uniffi-fixture-async-calls -- wasm2::test_async_timing
 
 import myModule, { alwaysReady, wakeItself } from "@/generated/futures";
