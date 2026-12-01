@@ -13,6 +13,12 @@ import { Asserts } from "./asserts";
 export type Profile = "sync" | "async";
 export type Capability = "threads" | "unwind";
 
+/** The shape generated code's `UniffiFinalizationRegistry` has. */
+export interface FinalizationRegistryLike<T> {
+  register(target: object, heldValue: T, unregisterToken?: object): void;
+  unregister(unregisterToken: object): boolean;
+}
+
 export interface ConformanceHost {
   flavour: string;
   profile: Profile;
@@ -23,8 +29,20 @@ export interface ConformanceHost {
   open(): Promise<RegisteredPlayer>;
   /** A new instance, where the flavour can make one (wasm2, async-wasm). */
   fresh?(): Promise<RegisteredPlayer>;
-  /** Ends every player this host opened, including fresh ones. */
+  /**
+   * Channel hosts only. A second channel, which one case may close. It must
+   * register no vtable.
+   */
+  openChannel?(): Promise<RegisteredPlayer>;
+  /** Ends every player this host opened, including fresh and opened ones. */
   close?(): void | Promise<void>;
+  /**
+   * Optional. A host whose engine has no `FinalizationRegistry` hands out what
+   * its generated code would use.
+   */
+  finalizationRegistry?<T>(
+    cleanup: (heldValue: T) => void,
+  ): FinalizationRegistryLike<T>;
   /** Synchronous and flushed: the last `start:` line names a hang. */
   log(line: string): void;
 }
@@ -81,10 +99,35 @@ export interface CaseContext {
   registerOnce(initFn: string, vtable: object): Promise<void>;
   alloc: (n: number) => Uint8Array;
   free: (view: Uint8Array) => void;
+  /** One forced collection, then one macrotask. */
+  collect(): Promise<void>;
+  /** The host's registry if it has one, else the engine's. */
+  finalizationRegistry<T>(
+    cleanup: (heldValue: T) => void,
+  ): FinalizationRegistryLike<T>;
+  /**
+   * Calls the player at once and returns without awaiting, for a cleanup,
+   * which must issue a free as generated code does: at once on the sync
+   * profile, unawaited on the async profile. A synchronous throw propagates.
+   */
+  fire<T = unknown>(
+    name: string,
+    ...args: unknown[]
+  ): Promise<{ value: T; status: CallStatus }>;
   rejects(
     guard: (e: any) => boolean,
     fn: () => Promise<unknown>,
   ): Promise<void>;
+  /**
+   * A channel of the case's own, opened under the case's timeout. Its calls
+   * count for coverage.
+   */
+  openChannel(): Promise<ChannelContext>;
+}
+
+/** A case's own channel, which the case may close. */
+export interface ChannelContext extends CaseContext {
+  close(): Promise<void>;
 }
 
 export interface Case {
@@ -315,6 +358,17 @@ async function invoke(
   return profile === "async" ? await result : result;
 }
 
+// Hermes has no FinalizationRegistry, so a host there hands out generated
+// code's stand-in.
+function finalizationRegistry<T>(
+  host: ConformanceHost,
+  cleanup: (heldValue: T) => void,
+): FinalizationRegistryLike<T> {
+  return host.finalizationRegistry
+    ? host.finalizationRegistry(cleanup)
+    : new (globalThis as any).FinalizationRegistry(cleanup);
+}
+
 // A native library holds one vtable per trait, which a second registration
 // would re-point. A host on a native library therefore hands out one player
 // object and no `fresh`. Keyed by player so that a fresh player registers
@@ -325,6 +379,7 @@ function context(
   player: RegisteredPlayer,
   host: ConformanceHost,
   called: Record<string, true>,
+  ms: number,
 ): CaseContext {
   const assert = new Asserts();
   const profile = host.profile;
@@ -380,6 +435,18 @@ function context(
     },
     alloc: (n) => player.rustbuffer_alloc(n),
     free: (view) => player.rustbuffer_free(view),
+    collect,
+    finalizationRegistry: (cleanup) => finalizationRegistry(host, cleanup),
+    fire(name: string, ...args: unknown[]) {
+      const status: CallStatus = { code: 0 };
+      const result = invokeSync(player, profile, name, args, status, called);
+      const p = Promise.resolve(result).then((value) => ({ value, status }));
+      // A case that fails before it handles `p` would otherwise leave a
+      // rejection that node treats as fatal, losing the run's summary. The
+      // caller still sees it through `p`.
+      p.then(undefined, () => {});
+      return p;
+    },
     async rejects(guard, fn) {
       let error: any = undefined;
       let threw = false;
@@ -396,6 +463,36 @@ function context(
         guard(error),
         () => `wrong rejection: ${describe(error)}`,
       );
+    },
+    async openChannel() {
+      const open = host.openChannel;
+      if (open === undefined) {
+        throw new Error(`the ${host.flavour} host opens no channels`);
+      }
+      const channel = await race(
+        () => open.call(host),
+        ms,
+        " opening a channel",
+      );
+      return channelContext(channel, host, called, ms);
+    },
+  };
+}
+
+function channelContext(
+  player: RegisteredPlayer,
+  host: ConformanceHost,
+  called: Record<string, true>,
+  ms: number,
+): ChannelContext {
+  return {
+    ...context(player, host, called, ms),
+    // On a native library it would re-point the trait's one vtable for every
+    // channel.
+    registerOnce: () =>
+      Promise.reject(new Error("a case's own channel registers no vtable")),
+    async close() {
+      await player.close();
     },
   };
 }
@@ -448,7 +545,8 @@ async function runOne(
   called: Record<string, true>,
 ): Promise<void> {
   const ms = options.caseTimeoutMs ?? 10000;
-  const run = () => race(() => c.run(context(player, host, called)), ms, "");
+  const run = () =>
+    race(() => c.run(context(player, host, called, ms)), ms, "");
   await run();
   if (!c.leakCheck) {
     return;

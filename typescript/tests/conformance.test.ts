@@ -588,6 +588,43 @@ asyncTest("a close that throws or rejects is a problem", async (t) => {
   t.end();
 });
 
+const FIRED = PREFIX + "r01_fired";
+
+asyncTest(
+  "fire passes a player's synchronous throw straight through",
+  async (t) => {
+    const player = fakePlayer(
+      { allocations: 0, trampolines: 0 },
+      {
+        [FIRED]: () => {
+          throw new RangeError("boom");
+        },
+      },
+    );
+    const report = await runCases(
+      1,
+      fakeHost(player),
+      [
+        aCase("r01.fire", async (c) => {
+          await c.call(PREFIX + "r01_ok");
+          let name = "nothing";
+          try {
+            c.fire(FIRED);
+          } catch (e: any) {
+            name = e.name;
+          }
+          c.assert.assertEqual(name, "RangeError");
+        }),
+      ],
+      {},
+      OPTIONS,
+    );
+    const result = resultOf(report, "r01.fire");
+    t.assertEqual(result.outcome, "pass", result.detail);
+    t.end();
+  },
+);
+
 const JOB: ThreadJob = {
   finished: PREFIX + "harness_finished",
   join: PREFIX + "harness_join",

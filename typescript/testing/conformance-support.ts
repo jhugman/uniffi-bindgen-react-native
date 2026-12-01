@@ -4,11 +4,16 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
 
-// What the rung scripts share beyond the runner: byte helpers, comparison and
-// the vtable plumbing. Like the runner it runs under Hermes (es5), so it has
-// no bigint literals, TextDecoder or `node:` imports. It imports the runner
-// relatively because `@/` resolves only in fixture runs and under Hermes.
-import type { CallStatus, CaseContext } from "./conformance";
+// What the rung scripts share beyond the runner: byte helpers, comparison, the
+// vtable plumbing and finalizer targets. Like the runner it runs under Hermes
+// (es5), so it has no bigint literals, TextDecoder or `node:` imports. It
+// imports the runner relatively because `@/` resolves only in fixture runs
+// and under Hermes.
+import type {
+  CallStatus,
+  CaseContext,
+  FinalizationRegistryLike,
+} from "./conformance";
 
 /** A big payload, 64 KiB: big enough that one leaked buffer is unmistakable. */
 export const BIG = 64 * 1024;
@@ -282,6 +287,44 @@ export async function waitUntil(
     await new Promise<void>((resolve) => setTimeout(resolve, 1));
   }
   throw new Error(`waited too long for ${what}`);
+}
+
+// An object freed by another's finalizer needs a later collection, and no
+// engine promises when a cleanup runs, so this loops. The yield comes first so
+// that each collection starts in a fresh job: a `WeakRef` made or derefed in
+// this job keeps its target until the job's microtasks drain.
+export async function collectUntil(
+  t: { collect(): Promise<void> },
+  check: () => boolean | Promise<boolean>,
+  what: string,
+): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    await t.collect();
+    if (await check()) {
+      return;
+    }
+  }
+  throw new Error(`waited too long for ${what}`);
+}
+
+/** A finalizer target for `h`, registered as generated code registers one. */
+export function bless(
+  registry: FinalizationRegistryLike<bigint>,
+  h: bigint,
+): object {
+  const guard = { p: h };
+  registry.register(guard, h, guard);
+  return guard;
+}
+
+// Synchronous, so no async frame holds the target: under es5 every local of an
+// async function lives until it returns.
+export function blessDropped(
+  registry: FinalizationRegistryLike<bigint>,
+  h: bigint,
+): void {
+  bless(registry, h);
 }
 
 // A debug Hermes has run about 37 times slower than release, and a thread may
