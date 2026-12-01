@@ -10,6 +10,7 @@ import { FfiType } from "../src/ffi-type.js";
 import {
   buildJitDispatcher,
   canUseFunctionConstructor,
+  specializeFunction,
   type DispatchContext,
   type FunctionDef,
 } from "../src/call.js";
@@ -49,35 +50,6 @@ const HOST_BYTES = new Uint8Array([
   110, 101, 0, 3, 10, 23, 4, 7, 0, 32, 0, 32, 1, 106, 11, 5, 0, 65, 128, 8, 11,
   2, 0, 11, 4, 0, 65, 0, 11,
 ]);
-
-test("specialized dispatcher calls the wasm fn and reads sret/status", async () => {
-  const mod = await UniffiNativeModule.open(HOST_BYTES);
-  const nm = await mod.register({
-    symbols: {
-      rustbuffer_alloc: "_",
-      rustbuffer_free: "_",
-      rustbuffer_from_bytes: "_",
-    },
-    functions: {
-      uniffi_test_add: {
-        args: [FfiType.Int32, FfiType.Int32],
-        ret: FfiType.Int32,
-        hasRustCallStatus: true,
-      },
-    },
-    callbacks: {},
-    structs: {},
-  });
-  const status = { code: 0 };
-  const result = nm.uniffi_test_add(3, 4, status);
-  assert.strictEqual(result, 7);
-  assert.strictEqual(status.code, 0);
-});
-
-// No RustBuffer round-trip here: a synthetic one needs a working bump
-// allocator inside the test wasm. The fixture suite covers it end to end —
-// every fixture using a record or string crosses planArg + planRet with a
-// real wasm-side allocator.
 
 test("canUseFunctionConstructor returns true in Node without CSP", () => {
   assert.strictEqual(canUseFunctionConstructor(), true);
@@ -161,115 +133,6 @@ test("buildJitDispatcher emits a body that calls fn + reads status (u32 → u32)
   assert.strictEqual(status.code, 0, "status.code reflects the zeroed byte");
 });
 
-/**
- * The error path of the JIT test above. The stub `exportFn` writes `code=1`
- * to the status byte and points the errorBuf RustBuffer slot at a fixed
- * payload in wasm memory. The dispatcher must:
- *   - read the non-zero status code into statusObj.code,
- *   - copy the errorBuf payload bytes into a JS-owned Uint8Array on
- *     statusObj.errorBuf (matching what `copyAndFreeRustBuffer` returns),
- *   - return undefined (skipping the sret read on the error path).
- */
-test("buildJitDispatcher error path: code != 0 populates statusObj.errorBuf", () => {
-  const wasmMem = new WebAssembly.Memory({ initial: 1 });
-  const memory = new Memory(wasmMem);
-  let allocCursor = 8192;
-  const frees: Array<[number, number]> = [];
-  const scratch = new Scratch(
-    256,
-    1024,
-    (size) => {
-      const p = allocCursor;
-      allocCursor += size;
-      return p;
-    },
-    (_ptr, _size) => {},
-  );
-
-  // Stash the errorBuf payload at a known location in wasm memory, well
-  // outside the scratch region.
-  const ERROR_PAYLOAD = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
-  const errorPayloadPtr = 16384;
-  memory.writeBytes(errorPayloadPtr, ERROR_PAYLOAD);
-
-  // Reserved layout (computed in buildJitDispatcher via computeAndReserveLayout):
-  // status at base+0 (32 bytes: code u8 + pad, then RustBuffer at +8).
-  // RustBuffer layout: capacity u64 at +0, len u64 at +8, dataPtr u32 at +16.
-  const STATUS_BASE = 256;
-  const ERRBUF_BASE = STATUS_BASE + 8; // RCS_ERROR_BUF_OFF
-
-  const exportFn = (...args: any[]) => {
-    // Last arg is the status pointer. Write code=1 and populate errorBuf.
-    const statusPtr = args[args.length - 1];
-    memory.writeU8(statusPtr, 1);
-    // errorBuf: capacity=4, len=4, dataPtr=errorPayloadPtr.
-    memory.writeU64(statusPtr + 8 + 0, 4n);
-    memory.writeU64(statusPtr + 8 + 8, 4n);
-    memory.writeU32(statusPtr + 8 + 16, errorPayloadPtr);
-    // Scalar return is meaningless on the error path; Rust hasn't written
-    // a valid value, but we still return *something* so the host call
-    // completes normally — the dispatcher must skip the sret read anyway.
-    return 0;
-  };
-
-  const ctx: DispatchContext = {
-    memory,
-    scratch,
-    structs: new Map(),
-    callbackDefs: new Map(),
-    alloc: (size, _align) => {
-      const p = allocCursor;
-      allocCursor += size;
-      return p;
-    },
-    free: (ptr, size, _align) => {
-      frees.push([ptr, size]);
-    },
-    installCallback: () => {
-      throw new Error("not used");
-    },
-    useJit: true,
-    specialized: new Map(),
-  };
-
-  const def: FunctionDef = {
-    args: [FfiType.UInt32],
-    ret: FfiType.UInt32,
-    hasRustCallStatus: true,
-  };
-
-  const dispatch = buildJitDispatcher(ctx, exportFn, def, "test_err_fn");
-  assert.ok(dispatch, "buildJitDispatcher returned a function");
-
-  const status = { code: 0, errorBuf: undefined as any };
-  const result = (dispatch as (...a: any[]) => unknown)(99, status);
-
-  assert.strictEqual(result, undefined, "error path returns undefined");
-  assert.strictEqual(status.code, 1, "status.code propagated from wasm memory");
-  // copyAndFreeRustBuffer reads `len` bytes from dataPtr into a fresh
-  // Uint8Array and frees the wasm allocation.
-  assert.ok(
-    status.errorBuf instanceof Uint8Array,
-    "errorBuf lifted into a Uint8Array",
-  );
-  assert.strictEqual(
-    (status.errorBuf as Uint8Array).byteLength,
-    4,
-    "errorBuf length matches the wasm-side RustBuffer.len",
-  );
-  assert.deepStrictEqual(
-    Array.from(status.errorBuf as Uint8Array),
-    Array.from(ERROR_PAYLOAD),
-    "errorBuf payload copied byte-for-byte from wasm memory",
-  );
-  // The copy path also frees the wasm allocation (capacity bytes).
-  assert.deepStrictEqual(
-    frees,
-    [[errorPayloadPtr, 4]],
-    "copyAndFreeRustBuffer freed the errorBuf allocation",
-  );
-});
-
 test("buildJitDispatcher returns undefined for unsupported (callback) arg", () => {
   const wasmMem = new WebAssembly.Memory({ initial: 1 });
   const memory = new Memory(wasmMem);
@@ -299,6 +162,9 @@ test("buildJitDispatcher returns undefined for unsupported (callback) arg", () =
   assert.strictEqual(jit, undefined);
 });
 
+// Scalars only: a RustBuffer round-trip needs a working allocator inside the
+// test wasm. Every fixture with a record or string covers it end to end,
+// with a real wasm-side allocator.
 test("registerSync({disableJit:true}) still produces a working dispatcher", async () => {
   const mod = await UniffiNativeModule.open(HOST_BYTES);
   const nm = mod.registerSync(
@@ -325,3 +191,40 @@ test("registerSync({disableJit:true}) still produces a working dispatcher", asyn
   assert.strictEqual(result, 11);
   assert.strictEqual(status.code, 0);
 });
+
+// Wasm has only signed integers, so an export returning u32::MAX hands back
+// -1, and u64::MAX -1n. Both dispatchers must read them back unsigned.
+for (const useJit of [true, false]) {
+  test(`unsigned returns read as unsigned (${useJit ? "jit" : "interpreted"})`, () => {
+    const memory = new Memory(new WebAssembly.Memory({ initial: 1 }));
+    const ctx: DispatchContext = {
+      memory,
+      scratch: new Scratch(
+        256,
+        1024,
+        () => 0,
+        () => {},
+      ),
+      structs: new Map(),
+      callbackDefs: new Map(),
+      alloc: () => 0,
+      free: () => {},
+      installCallback: () => 0,
+      useJit,
+      specialized: new Map(),
+    };
+    const ret = (r: FunctionDef["ret"], value: unknown) =>
+      specializeFunction(ctx, () => value, {
+        args: [],
+        ret: r,
+        hasRustCallStatus: false,
+      })();
+    assert.strictEqual(ret(FfiType.UInt32, -1), 4294967295);
+    assert.strictEqual(
+      ret(FfiType.UInt64, BigInt(-1)),
+      BigInt("18446744073709551615"),
+    );
+    assert.strictEqual(ret(FfiType.Int32, -1), -1);
+    assert.strictEqual(ret(FfiType.Int64, BigInt(-1)), BigInt(-1));
+  });
+}

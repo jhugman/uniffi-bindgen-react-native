@@ -269,14 +269,18 @@ function planRet(t: FfiTypeDesc): RetPlan {
   switch (t.tag) {
     case "Void":
       return { ...retSlot(t), finish: () => undefined };
+    // Wasm integers are signed, so the unsigned 32- and 64-bit returns are
+    // reinterpreted; u8 and u16 arrive zero-extended already.
+    case "UInt32":
+      return { ...retSlot(t), finish: (_c, _b, r) => r >>> 0 };
+    case "UInt64":
+      return { ...retSlot(t), finish: (_c, _b, r) => BigInt.asUintN(64, r) };
     case "UInt8":
     case "Int8":
     case "UInt16":
     case "Int16":
-    case "UInt32":
     case "Int32":
     case "Handle":
-    case "UInt64":
     case "Int64":
     case "Float32":
     case "Float64":
@@ -482,13 +486,16 @@ function buildReturnReader(retTag: string, sretBase: number): string {
   switch (retTag) {
     case "Void":
       return "return undefined;";
+    // As in `planRet`: wasm hands the unsigned returns back signed.
+    case "UInt32":
+      return "return scalarRet >>> 0;";
+    case "UInt64":
+      return "return BigInt.asUintN(64, scalarRet);";
     case "UInt8":
     case "Int8":
     case "UInt16":
     case "Int16":
-    case "UInt32":
     case "Int32":
-    case "UInt64":
     case "Int64":
     case "Handle":
     case "Float32":
