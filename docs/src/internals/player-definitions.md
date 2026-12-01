@@ -125,7 +125,7 @@ uniffi_uniffi_futures_fn_method_megaphone_say_after: {
 },
 ```
 
-The player resolves those four exports by name and gives them UniFFI's fixed shapes, and it supplies the `RustFutureContinuationCallback` itself, so the table has no entry for it. `napi` and `jsi2` run the loop in `runtimes/core` and `wasm2` in `@ubjs/core`; in each, the generated code makes one call per await.
+The player resolves those four exports by name and gives them UniFFI's fixed shapes, and it supplies the `RustFutureContinuationCallback` itself, so the table has no entry for it. `napi` and `jsi2` run the loop in `runtimes/core`, `napi` on its JS thread and `jsi2` on core's `ubrn-player` thread, and `wasm2` runs it in `@ubjs/core`; in each, the generated code makes one call per await.
 
 The bindgen lists every scaffolding function, object clone and free, vtable init, the contract-version export and every checksum. It never lists the `rustbuffer_*` exports; those live in `symbols`. For async functions, every flavor names each future-starting export's `rust_future_poll`, `complete`, `cancel` and `free` family in `async` and leaves them out of `functions`. The filter is `should_include_function` in [`ffi_module/builder.rs`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/ffi_module/builder.rs).
 
@@ -222,11 +222,11 @@ ForeignFutureDroppedCallbackStruct: [
 
 ## Per-flavor differences
 
-The table body is the same text in all three flavors. Each runs the poll loop itself: `napi` and `jsi2` in `runtimes/core`, in Rust, and `wasm2` in `@ubjs/core`, and every table names each async function's future family in `async` (see [`functions`](#functions)). The template, [`wrapper-ffi-player.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/templates/wrapper-ffi-player.ts), switches only the framing.
+The table body is the same text in all three flavors. Each runs the poll loop itself: `napi` and `jsi2` in `runtimes/core`, in Rust (`jsi2` on core's `ubrn-player` thread, not the JS thread), and `wasm2` in `@ubjs/core`, and every table names each async function's future family in `async` (see [`functions`](#functions)). The template, [`wrapper-ffi-player.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/templates/wrapper-ffi-player.ts), switches only the framing.
 
 | | `napi` | `wasm2` | `jsi2` |
 | - | ------ | ------- | ------ |
-| Runs the poll loop | in `runtimes/core` (Rust) | in `@ubjs/core` (TypeScript) | in `runtimes/core` (Rust) |
+| Runs the poll loop | in `runtimes/core` (Rust), on the JS thread | in `@ubjs/core` (TypeScript) | in `runtimes/core` (Rust), on its `ubrn-player` thread |
 | `FfiType` comes from | `@ubjs/node` default export | `@ubjs/core` | `@ubjs/core` |
 | Type check on the literal | none | `satisfies ModuleDefinitions` | none |
 | Registered by | `UniffiNativeModule.open(path).register(DEFINITIONS)` in the getter | `registerSync(PLAYER_DEFINITIONS)` from the generated `index.ts` | `globalThis.uniffi.open(path).register(DEFINITIONS)` in the getter |
