@@ -2086,6 +2086,7 @@ dependencies = [
 name = "uniffi-fixture-conformance"
 version = "0.22.0"
 dependencies = [
+ "async-trait",
  "conformance-alloc",
  "thiserror 2.0.19",
  "ubrn_fixture_testing",
@@ -2284,7 +2285,6 @@ dependencies = [
 name = "uniffi-fixture-simple"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "thiserror 2.0.19",
  "tokio",
  "uniffi",
