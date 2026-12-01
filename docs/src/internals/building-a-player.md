@@ -78,7 +78,9 @@ Every rung script imports `host` from `@/generated/conformance-host`. It is a `C
 | `filter` | The case-id prefixes to run, or `undefined` for all |
 | `open()` | The registered player |
 | `fresh()` | Optional: a new instance, for cases marked `isolate` |
-| `close()` | Optional: ends what `open()` and `fresh()` started. The runner calls it once, after the last case |
+| `openChannel()` | Channel hosts only: a second channel, over a Worker of its own, which one case may close. Nothing registers a vtable on it |
+| `finalizationRegistry(cleanup)` | Optional: the registry generated code would use. Without it, a case gets the engine's `FinalizationRegistry`. jsi2's is generated code's `uniffiFinalizationRegistry` |
+| `close()` | Optional: ends what `open()`, `fresh()` and `openChannel()` started. The runner calls it once, after the last case |
 | `log(line)` | Writes one line, synchronously |
 
 napi's is short:
@@ -197,7 +199,7 @@ The harness adds its own failures:
 - `exited with <status>; <summary>`: the rung failed, and this is its summary.
 - `exited with <status>, but <summary>`: the script exited cleanly although its summary counts a failure, so the host lost the runner's failure.
 
-A single case also has its own timeout, 10 seconds, after which it fails with `timed out after 10000 ms`. The same limit applies around the steps outside the case body, so a case's details may read `timed out after <n> ms reading <counter>`, the leak check's counter read, or, for an isolated case, `timed out after <n> ms opening the player`. A channel host also writes `worker failed: <why>` to stderr when its Worker errors or exits before `close()`; the calls that follow then fail at once, not after the timeout.
+A single case also has its own timeout, 10 seconds, after which it fails with `timed out after 10000 ms`. The same limit applies around the steps outside the case body, so a case's details may read `timed out after <n> ms reading <counter>`, the leak check's counter read, or, for an isolated case, `timed out after <n> ms opening the player`. A channel host also writes `worker failed: <why>` to stderr when its Worker errors, or exits before its channel or the host closes; the calls that follow then fail at once, not after the timeout.
 
 ## Callbacks
 
@@ -284,6 +286,21 @@ A case runs a Rust thread through a job. A `*_on_thread` export spawns the threa
 
 jsi2 parks every cross-thread callback of a module on one condition variable, and wakes them all with each answer. `r10.callbacks-from-threads-at-once` and `r11.threads-at-once` exercise that: each thread must get its own answers.
 
+## Finalizer frees
+
+Generated code gives each object a guard, a plain object registered with a `FinalizationRegistry` under the object's handle, and frees the handle from the registry's cleanup once the guard is collected. Its `uniffiDestroy` frees explicitly and unregisters the guard, so the finalizer never frees that handle again.
+
+A player needs no finalizer machinery of its own: it needs a free export that works when a cleanup task calls it. On napi, wasm2 and both channels, the registry is V8's. There rung 12 pins generated code's shape over paths that other rungs already check, not new player behaviour. A channel's finalizer free reaches the Worker as an ordinary call, so the free itself is rung 4's, a vtable free forwarded to the page is rung 5's, and a free served while an async entry is parked is rung 8's. Rung 12 is a player check on jsi2 alone, whose registry is the player's.
+
+Hermes has no `FinalizationRegistry`, so there the player supplies one: jsi2's shim installs `globalThis.uniffi.createFinalizationRegistry`, and generated code's `uniffiFinalizationRegistry` picks it when the engine has none. jsi2's host hands that selector to the cases through `finalizationRegistry`, so rung 12 runs the registry generated code runs.
+
+A rung 12 case plays generated code's part. It registers a guard with `bless` or `blessDropped`, from `typescript/testing/conformance-support.ts`, and its cleanup frees through `t.fire`, which calls the player at once and does not await: synchronously on the `sync` profile, as `freePointer` does, and posted on the `async` profile, as generated code's unawaited free is. Two things keep the waits honest:
+
+- **A target is made and dropped in a synchronous helper.** Under es5, which the Hermes bundle targets, every local of an `async` function lives until the function returns, so a guard made in a case's body would never be collected. `blessDropped` makes, registers and drops one in a single synchronous call. A case that must hold a guard keeps it from `bless` and clears the variable.
+- **A case waits with `collectUntil`, never with a fixed sleep or one collection.** Each try yields a macrotask, forces a collection and checks. The yield comes first because a `WeakRef` made or read in a job keeps its target until the job ends. No engine promises when a cleanup runs, and an object that another object's finalizer releases needs a second collection.
+
+A cleanup runs as a task of its own on V8 and on jsi2, so a finalizer free never lands inside a sync call or a sync callback. It can land between calls, or while an async call holds a clone of the same object. And a free's `Drop` can call a foreign object's vtable free: nested inside the free on the `sync` profile, and forwarded to the page on a channel.
+
 ## Reaching the suite from a channel
 
 A channel is a sender, which a caller uses as if it were the player, and a receiver, which runs a real player at the other end of a port. Its host has the `async` profile. `crates/ubrn_fixture_testing/src/async_wasm.rs` writes both channel hosts through `channel_host(flavour, capabilities, fresh, filter)`; `async_napi.rs` is the second caller.
@@ -300,7 +317,7 @@ Three things follow from running a Worker per `open()`:
 
 - **`close()` ends every Worker.** A live Worker keeps node running after the summary, and the run would hang. The runner calls `close()` once, in a `finally`, under the case timeout, and reports `close failed:` or `close timed out after` as a problem.
 - **A dead Worker closes its sender.** A node `MessagePort` emits `close` when its far end goes, but `@ubjs/worker` listens only for a `closed` thenable, which node ports lack, so without this every call to a dead Worker waits out its timeout. `channel_host` listens for the Worker's `error` and unexpected `exit`, writes `worker failed:` to stderr and closes the sender. A Worker that crashes at any point, even after its case's last reply, fails the run at `host.close()`, with `close failed: a Worker crashed`.
-- **`fresh` is optional.** `async-wasm` gives an isolated case a Worker of its own. `async-napi` does not: it declares `unwind`, so no case needs one, and a second Worker would register the table again on the same native library.
+- **`fresh` is optional.** `async-wasm` gives an isolated case a Worker of its own. `async-napi` does not: it declares `unwind`, so no case needs one. `openChannel` is a second Worker on both, and safe on async-napi's one native library only because nothing registers a vtable over it: registering the table is symbol lookup, but a vtable would re-point the trait's one static for every Worker.
 
 The leak check differs on a channel:
 
@@ -321,15 +338,26 @@ No uniffi shape reaches what is left. Generated `--async` code has no sync metho
 
 So the receiver answers every blocking callback inside the Worker, and no Rust thread ever waits on the page. That is why rung 10 passes on a channel to napi, whose Rust threads call back into the Worker. A new channel must keep it.
 
+## Closing a channel
+
+Rung 13 closes a channel, which only an `async` host has, so the direct players report it not applicable. A case closes a channel of its own, from `t.openChannel()`, with the sender's `close()`, and reads what the far end did through the run's shared channel. The rules a channel must keep:
+
+- **After `close()`, every call rejects with `ChannelClosedError`, and none throws synchronously.** That covers constructors, clones, frees and async entries too. Generated code's free inside a finalizer goes through `uniffiIgnoreVoidResult`, which ignores a rejection by that name. A synchronous throw from a cleanup would be uncaught, and any other name logs an error for every finalizer after close.
+- **Every call in flight at `close()` is rejected with `ChannelClosedError`**, frees and ordinary calls as well as async entries, and an async entry is cancelled in the far end, which drops its future. On async-napi both Workers share the library's counters, so the case sees the cancel; on async-wasm each Worker has its own instance, and the sender's unit tests pin the posted cancel instead.
+- **Rust keeps whatever the page didn't free** until the far end ends. A closed channel answers no calls, so rung 13's cases take no leak check.
+- **On node `@ubjs/worker` never hears a port close.** A node `MessagePort` emits `close`, but has no `closed` promise, the only thing `@ubjs/worker` listens for, so the hosts watch the Worker's `exit`, as above. Closing a node sender closes both ends, so a case's own Worker exits by itself soon after its `close()`, with code 0, which is no crash.
+
+A new channel must keep all of this.
+
 ## Finishing on the fixtures
 
 The ladder is the guide; the fixtures are the gate. Add the flavour to each fixture's `build_foreign_language_testcases!` in `fixtures/*/tests/test_bindings.rs`, and the player is done when they pass.
 
 The ladder cannot promise that every fixture then passes. Fixtures also reach surface outside the table, and these gate it:
 
-- **jsi2's async calls.** Its rung 8 and 9 cases, and rung 10's wake case, are `todo` until the native async poll loop lands, so until then its async entries are covered by the `jsi2::` fixtures alone. Rung 10 covers an async callback method awaited from another thread, `String` only; the fixtures still cover the other result widths, and async callbacks awaited on the JS thread.
+- **jsi2's async calls.** Its rung 8 and 9 cases, rung 10's wake case and rung 12's `r12.free-while-call-in-flight` are `todo` until the native async poll loop lands, so until then its async entries are covered by the `jsi2::` fixtures alone. Rung 10 covers an async callback method awaited from another thread, `String` only; the fixtures still cover the other result widths, and async callbacks awaited on the JS thread.
 - **Several namespaces on one library.** The conformance crate has one namespace. `fixtures/ext-types` has four, and runs on every flavour.
 - **jsi2's string helpers.** `runtimes/jsi/cpp/shim.cpp` installs `ubrn_uniffi_internal_fn_func_ffi__string_*`, which jsi2's generated code calls to convert strings. Every fixture with a string in its API gates them on Jsi2.
-- **jsi2's finalization registry.** `globalThis.uniffi.createFinalizationRegistry` is gated by `fixtures/coverall/tests/bindings/test_jsi2_finalization_registry.ts`.
+- **jsi2's finalization registry.** Rung 12 runs `globalThis.uniffi.createFinalizationRegistry` through generated code's selector. Its edge cases, BigInt edges, two registries, a cleanup that throws and the `TypeError`s, are gated by `fixtures/coverall/tests/bindings/test_jsi2_finalization_registry.ts`.
 
 When a ladder-passing player fails a fixture on a bug that a rule over the table could state, that rule belongs in the suite as a case.
