@@ -59,7 +59,7 @@ The rest of the wiring for a new flavour:
 
 - a `Flavor` variant in `crates/ubrn_fixture_testing/src/lib.rs`, with its entries in `tsconfig_runtimes`;
 - the flavour on each line of `build_conformance_testcases!` in `fixtures/conformance/tests/test_bindings.rs`;
-- for a sync player, the flavour on each line of the same macro in `fixtures/conformance-sync/tests/test_bindings.rs`, which holds rungs 6 and 7;
+- for a sync player, the flavour on each line of the same macro in `fixtures/conformance-sync/tests/test_bindings.rs`, which holds rungs 6, 7 and 11;
 - a module under `selftest` in `fixtures/conformance/tests/test_bindings.rs`, which runs [`r00_selftest.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r00_selftest.ts) and expects it to fail;
 - a key in [`todo.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/todo.ts) and, for a sync player, in the second crate's [`todo.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance-sync/tests/bindings/todo.ts);
 - a CI job, or a step in one.
@@ -149,7 +149,7 @@ myplayer: {
 
 A todo case that fails with that text is reported as todo, and the rung still passes. One that fails some other way fails the rung, so a todo hides only the failure it names. A todo case that passes fails the rung and asks for its entry to be removed, and an entry that names no case of its rung fails that rung, so the list cannot go stale. A rung with a todo case does not check its coverage.
 
-Rungs 6 and 7 are in the second crate, so a sync player climbs them there:
+Rungs 6, 7 and 11 are in the second crate, so a sync player climbs them there:
 
 ```sh
 UBRN_CONFORMANCE_FILTER=r06. cargo test -p uniffi-fixture-conformance-sync -- myplayer::r06_callbacks
@@ -163,6 +163,8 @@ cargo test -p uniffi-fixture-conformance-sync -- myplayer::
 ```
 
 The first pattern also selects `selftest::myplayer::a_failing_case_fails_the_run`. The selftest is the main crate's alone, so the second selects none. A channel skips the second crate: its bindings come from the `--async` bindgen, which cannot build it.
+
+Every rung 10 and 11 case needs `threads`. A flavour without it sees both rungs all not applicable, which passes.
 
 ## Reading the summary
 
@@ -264,6 +266,24 @@ Rust calls `free(handle)` once, when it drops the future, whether it was complet
 
 `AsyncMethods`, in `typescript/testing/conformance-support.ts`, is the plumbing one async trait needs. `method(name, defaultValue)` makes a vtable method that mints a future handle, returns it with the shared `free`, and puts the call in an inbox, `calls`. The case takes each call from there and settles it with `futureOk(value)` or `futureFail(code, errorBuf, defaultValue)`. `frees` records the handles Rust freed, and `unsettled()` counts the calls not yet settled, which each case checks is 0 at its end.
 
+## Callbacks from another thread
+
+From rung 10 on, Rust calls back from a thread it spawned, not the JS thread. The player sorts those callbacks into two kinds.
+
+- **It blocks the calling thread for any callback that hands something back:** a return value, as `uniffi_clone`'s handle; an out-return, as a sync method's value or an async method's `{ handle, free }` struct; or a status. It runs the callback on the JS thread, on a later turn and never on the calling thread. It then writes through the parked thread's pointers, or copies the return value, and releases the thread. It waits however long JS takes: a timeout hands Rust zeros.
+- **It posts only the void, status-less callbacks, the frees and the continuation, and does not wait.** A void method with a status is not one of them: it blocks like the rest, or its error is lost. uniffi calls the continuation under the future's scheduler lock, which `poll` and `cancel` take on the JS thread, so a player that waited for JS there would deadlock.
+
+A free posted this way arrives on a later macrotask, in no order relative to the call's result. Generated code doesn't depend on one, so no case pins it: each waits for its frees with `waitUntil`.
+
+The host must deliver posted callbacks while a case waits. napi's ThreadsafeFunctions are unref'd, and the test-runner's loop runs only while a timer is pending. The runner's own per-case timer keeps either loop running during a case, so the ladder can't see a host that lets its loop exit with a wake in flight.
+
+A case runs a Rust thread through a job. A `*_on_thread` export spawns the thread and returns a job id at once. `awaitThread`, in `typescript/testing/conformance-support.ts`, waits until `*_finished(job)` says so, then calls `*_join(job)`, and the join refuses a job still running. A join on a thread that still calls back would block the JS thread that the callback needs, and no timer could fire to end the wait. Two helpers hold the JS thread on purpose, for a bounded time, and never join:
+
+- **`spinUntilFinished`**, for up to 2 seconds, where the thread has only posts left. A player that waits for JS to run a post fails.
+- **`holdParked`**, for 100 ms, where the thread's next callback blocks. It fails if the thread finishes or a call arrives, so a player that runs a blocking callback without a JS turn fails.
+
+jsi2 parks every cross-thread callback of a module on one condition variable, and wakes them all with each answer. `r10.callbacks-from-threads-at-once` and `r11.threads-at-once` exercise that: each thread must get its own answers.
+
 ## Reaching the suite from a channel
 
 A channel is a sender, which a caller uses as if it were the player, and a receiver, which runs a real player at the other end of a port. Its host has the `async` profile. `crates/ubrn_fixture_testing/src/async_wasm.rs` writes both channel hosts through `channel_host(flavour, capabilities, fresh, filter)`; `async_napi.rs` is the second caller.
@@ -299,13 +319,15 @@ Rust calls a callback synchronously, and a port can only answer later. The recei
 
 No uniffi shape reaches what is left. Generated `--async` code has no sync methods, so only a hand-written table reaches the refusal, and the suite has no case for it.
 
+So the receiver answers every blocking callback inside the Worker, and no Rust thread ever waits on the page. That is why rung 10 passes on a channel to napi, whose Rust threads call back into the Worker. A new channel must keep it.
+
 ## Finishing on the fixtures
 
 The ladder is the guide; the fixtures are the gate. Add the flavour to each fixture's `build_foreign_language_testcases!` in `fixtures/*/tests/test_bindings.rs`, and the player is done when they pass.
 
 The ladder cannot promise that every fixture then passes. Fixtures also reach surface outside the table, and these gate it:
 
-- **jsi2's async calls.** Its rung 8 and 9 cases are `todo` until the native async poll loop lands, so until then its async entries and async callbacks are covered by the `jsi2::` fixtures alone.
+- **jsi2's async calls.** Its rung 8 and 9 cases, and rung 10's wake case, are `todo` until the native async poll loop lands, so until then its async entries are covered by the `jsi2::` fixtures alone. Rung 10 covers an async callback method awaited from another thread, `String` only; the fixtures still cover the other result widths, and async callbacks awaited on the JS thread.
 - **Several namespaces on one library.** The conformance crate has one namespace. `fixtures/ext-types` has four, and runs on every flavour.
 - **jsi2's string helpers.** `runtimes/jsi/cpp/shim.cpp` installs `ubrn_uniffi_internal_fn_func_ffi__string_*`, which jsi2's generated code calls to convert strings. Every fixture with a string in its API gates them on Jsi2.
 - **jsi2's finalization registry.** `globalThis.uniffi.createFinalizationRegistry` is gated by `fixtures/coverall/tests/bindings/test_jsi2_finalization_registry.ts`.
