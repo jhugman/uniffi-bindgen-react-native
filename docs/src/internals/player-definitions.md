@@ -14,7 +14,7 @@ Three flavors are players and they share one table:
 | `wasm2` | `@ubjs/wasm`, pure TypeScript | `runtimes/wasm/core` |
 | `jsi2` | a C++ shim over `runtimes/core`, installed as `globalThis.uniffi` | `runtimes/core` |
 
-The bindgen emits the table into `<namespace>-ffi.ts` as a constant named `DEFINITIONS`. The table body is identical across the three flavors. Only the import that supplies the `FfiType` factory and the call that registers the table differ. See [Per-flavor differences](#per-flavor-differences).
+The bindgen emits the table into `<namespace>-ffi.ts` as a constant named `DEFINITIONS`. The table body is identical across the three flavors, except that a `jsi2` table generated under [`asyncDelivery`](../reference/uniffi-toml.md#calling-the-player-asynchronously) also carries `asyncDelivery: true`, and the shim then posts every call to its player thread. Otherwise only the import that supplies the `FfiType` factory and the call that registers the table differ. See [Per-flavor differences](#per-flavor-differences).
 
 ## The root object
 
@@ -222,7 +222,7 @@ ForeignFutureDroppedCallbackStruct: [
 
 ## Per-flavor differences
 
-The table body is the same text in all three flavors. Each runs the poll loop itself: `napi` and `jsi2` in `runtimes/core`, in Rust (`jsi2` on core's `ubrn-player` thread, not the JS thread), and `wasm2` in `@ubjs/core`, and every table names each async function's future family in `async` (see [`functions`](#functions)). The template, [`wrapper-ffi-player.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/templates/wrapper-ffi-player.ts), switches only the framing.
+The table body is the same text in all three flavors, but for `jsi2`'s `asyncDelivery` key. Each runs the poll loop itself: `napi` and `jsi2` in `runtimes/core`, in Rust (`jsi2` on core's `ubrn-player` thread, not the JS thread), and `wasm2` in `@ubjs/core`, and every table names each async function's future family in `async` (see [`functions`](#functions)). The template, [`wrapper-ffi-player.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/templates/wrapper-ffi-player.ts), switches only the framing.
 
 | | `napi` | `wasm2` | `jsi2` |
 | - | ------ | ------- | ------ |
@@ -232,6 +232,7 @@ The table body is the same text in all three flavors. Each runs the poll loop it
 | Registered by | `UniffiNativeModule.open(path).register(DEFINITIONS)` in the getter | `registerSync(PLAYER_DEFINITIONS)` from the generated `index.ts` | `globalThis.uniffi.open(path).register(DEFINITIONS)` in the getter |
 | Parsed by | `runtimes/napi/src/register/spec_from_js.rs` | `registerSync` in `runtimes/wasm/core/src/module.ts` | `runtimes/jsi/cpp/shim.cpp`, into a `#[repr(C)]` spec for `runtimes/core` |
 | Missing `callbacks` or `structs` | tolerated | error | tolerated |
+| `asyncDelivery: true` | never emitted | never emitted: under `asyncDelivery` a port carries the calls | emitted under `asyncDelivery`; the shim posts every call, `clone`, `free` and function-pointer call to the `ubrn-player` thread, and keeps the allocator and string helpers synchronous |
 
 Two of those rows matter when you edit the vocabulary.
 
@@ -277,7 +278,7 @@ The table says what each export looks like. The conformance suite says what a pl
 | 12 | Finalizer frees | Objects freed once by their finalizer, through their free export; an object freed and unregistered is not freed again; a trait object Rust implements, and an object holding a clone of it; a free whose `Drop` calls a foreign object's vtable free, and what that object held; a free while an async call holds a clone | [`r12_finalizers.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r12_finalizers.ts) |
 | 13 | Close | Async only. After `close()` every call rejects with `ChannelClosedError` and none throws; every call in flight is rejected, frees included, and an async one is cancelled in the far end | [`r13_close.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r13_close.ts) |
 
-Each case names the profiles it applies to. The `sync` profile is a player called directly, whose functions without `async` must return their value rather than a thenable; the `async` profile is a channel, whose every function returns a Promise. Both run, except on rungs 6, 7 and 11, which are sync only, and rung 13, which is async only. `async-wasm` runs the `async` profile on rungs 1 to 5, 8, 9, 12 and 13, and reports rung 10 not applicable; `async-napi` runs it on rungs 1 to 5, 8 to 10, 12 and 13. napi runs `sync` on every rung but reports rung 13 not applicable. wasm2 does too, and also reports rungs 10 and 11 not applicable, because it has no `threads`. jsi2 runs `sync` on rungs 1 to 12, and reports rung 13 not applicable. A channel may transfer an argument buffer, so a caller never reads an argument after the call.
+Each case names the profiles it applies to. The `sync` profile is a player called directly, whose functions without `async` must return their value rather than a thenable; the `async` profile is a player whose every function returns a Promise, which is a channel or jsi2 with `asyncDelivery`. Both run, except on rungs 6, 7 and 11, which are sync only, and rung 13, which needs a channel. `async-wasm` runs the `async` profile on rungs 1 to 5, 8, 9, 12 and 13, and reports rung 10 not applicable; `async-napi` runs it on rungs 1 to 5, 8 to 10, 12 and 13. napi runs `sync` on every rung but reports rung 13 not applicable. wasm2 does too, and also reports rungs 10 and 11 not applicable, because it has no `threads`. jsi2 runs `sync` on rungs 1 to 12, and reports rung 13 not applicable. `async-jsi2`, which is jsi2 with `asyncDelivery`, runs `async` on rungs 1 to 5, 8 to 10 and 12, and reports rung 13 not applicable: it is no channel, so Rust's clone of a foreign handle reaches the caller's vtable as it does on the `sync` profile. A channel may transfer an argument buffer, so a caller never reads an argument after the call.
 
 Rungs 6, 7 and 11 need traits with sync methods, and the `--async` bindgen that the channels use rejects a sync callback method, so they live in `fixtures/conformance-sync`, which only the sync players build. That crate has no rung 1, so nothing calls its checksums or contract version, and nothing checks it for exports no rung owns.
 

@@ -73,7 +73,7 @@ Every rung script imports `host` from `@/generated/conformance-host`. It is a `C
 | Field | What it is |
 | ----- | ---------- |
 | `flavour` | The flavour's name, as in `todo.ts` and the summary |
-| `profile` | `"sync"` for a player called directly, `"async"` for a channel |
+| `profile` | `"sync"` for a player whose functions return their values, `"async"` for one whose every function returns a Promise: a channel, or jsi2 with `asyncDelivery` |
 | `capabilities` | What the player can do; see [Capabilities](#capabilities) |
 | `filter` | The case-id prefixes to run, or `undefined` for all |
 | `open()` | The registered player |
@@ -109,12 +109,15 @@ A host for Hermes compiles at ES5, with no `node:` imports, as the runner and th
 
 ## Capabilities
 
-A player declares two capabilities, or neither:
+A player declares the capabilities it has, or none:
 
-| Capability | Meaning | napi | wasm2 | jsi2 | channel to wasm2 | channel to napi |
-| ---------- | ------- | ---- | ----- | ---- | ---------------- | --------------- |
-| `threads` | Rust can call back into JavaScript from another thread | yes | no | yes | no | yes |
-| `unwind` | A Rust panic unwinds, so the call reports status 2 and the player stays usable | yes | no | yes | no | yes |
+| Capability | Meaning | napi | wasm2 | jsi2 | jsi2 with `asyncDelivery` | channel to wasm2 | channel to napi |
+| ---------- | ------- | ---- | ----- | ---- | ------------------------- | ---------------- | --------------- |
+| `threads` | Rust can call back into JavaScript from another thread | yes | no | yes | yes | no | yes |
+| `unwind` | A Rust panic unwinds, so the call reports status 2 and the player stays usable | yes | no | yes | yes | no | yes |
+| `channel` | The player is behind a channel: a receiver answers a foreign handle's clone, and the caller can close it | no | no | no | no | yes | yes |
+
+jsi2 with `asyncDelivery` has the `async` profile without being a channel. Every function returns a Promise, but nothing stands between Rust and the caller's vtable, and there is nothing to close.
 
 A case lists what it `needs`. When the host lacks one, the case does not run and the output says it is not applicable. Some cases branch instead: `r03.panic` expects status 2 with `unwind` and a thrown `RuntimeError` without it.
 
@@ -340,7 +343,7 @@ So the receiver answers every blocking callback inside the Worker, and no Rust t
 
 ## Closing a channel
 
-Rung 13 closes a channel, which only an `async` host has, so the direct players report it not applicable. A case closes a channel of its own, from `t.openChannel()`, with the sender's `close()`, and reads what the far end did through the run's shared channel. The rules a channel must keep:
+Rung 13 closes a channel, so its cases need `channel`, and the direct players report it not applicable. A case closes a channel of its own, from `t.openChannel()`, with the sender's `close()`, and reads what the far end did through the run's shared channel. The rules a channel must keep:
 
 - **After `close()`, every call rejects with `ChannelClosedError`, and none throws synchronously.** That covers constructors, clones, frees and async entries too. Generated code's free inside a finalizer goes through `uniffiIgnoreVoidResult`, which ignores a rejection by that name. A synchronous throw from a cleanup would be uncaught, and any other name logs an error for every finalizer after close.
 - **Every call in flight at `close()` is rejected with `ChannelClosedError`**, frees and ordinary calls as well as async entries, and an async entry is cancelled in the far end, which drops its future. On async-napi both Workers share the library's counters, so the case sees the cancel; on async-wasm each Worker has its own instance, and the sender's unit tests pin the posted cancel instead.

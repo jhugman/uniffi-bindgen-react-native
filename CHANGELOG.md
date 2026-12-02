@@ -11,6 +11,7 @@
 - `@ubjs/node`: `unload()` now rejects an async call still in flight instead of leaving it pending. Await or abort your async calls first if you need their results ([#540](https://github.com/jhugman/uniffi-bindgen-react-native/pull/540)).
 - `@ubjs/react-native` now needs React Native 0.83 or later: it supports React Native releases from the last 12 months. Upgrade React Native first, then regenerate your `jsi2` bindings and upgrade `@ubjs/react-native` together ([#541](https://github.com/jhugman/uniffi-bindgen-react-native/pull/541)).
 - `jsi2`: async functions now run their Rust code off the JS thread, on a shared `ubrn-player` thread. Each async call costs about 0.2 ms more on Android (measured on a Pixel 9a) and nothing measurable on iOS (an iPhone 15), so on Android batch calls you make in bursts, and don't hold a Rust lock across a callback into JS ([#542](https://github.com/jhugman/uniffi-bindgen-react-native/pull/542)).
+- `jsi2` now accepts `asyncDelivery = true`: every call then runs off the JS thread, in the order you made it, at about 0.2 ms a call on Android against about 0.01 ms under `forceAsync` (measured on a Pixel 9a), and about 0.014 ms on iOS (an iPhone 15). To switch from `forceAsync`, follow the [jsi2 guide's migration steps and checks](https://jhugman.github.io/uniffi-bindgen-react-native/reference/jsi2.html#moving-from-forceasync) ([#543](https://github.com/jhugman/uniffi-bindgen-react-native/pull/543)).
 
 ### Fixes
 

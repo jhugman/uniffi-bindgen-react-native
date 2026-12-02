@@ -3,7 +3,7 @@ The `uniffi.toml` file is a toml file used to customize [the generation of C++ a
 To include the file when invoking `ubrn`, specify the path in the
 [corresponding key of the config](../reference/config-yaml.md#bindings).
 
-As of time of writing, `[bindings.typescript]` supports `logLevel`, `consoleImport`, `customTypes`, `strictObjectTypes`, `strictTypeChecking`, `strictByteArrays` and `forceAsync`; `[bindings.kotlin]` supports `cdylib_name` and `package_name`. Each is described below.
+As of time of writing, `[bindings.typescript]` supports `logLevel`, `consoleImport`, `customTypes`, `strictObjectTypes`, `strictTypeChecking`, `strictByteArrays`, `forceAsync` and `asyncDelivery`; `[bindings.kotlin]` supports `cdylib_name` and `package_name`. Each is described below.
 
 ### Opting out of Interface generation
 
@@ -99,22 +99,29 @@ The [`force-async`](https://github.com/jhugman/uniffi-bindgen-react-native/tree/
 
 ### Calling the player asynchronously
 
-`asyncDelivery` generates call bodies that `await` the player. It is for a player that answers over a message port — the wasm2 player in a worker, behind `@ubjs/worker` — where a synchronous call cannot exist.
+`asyncDelivery` is a contract about the calling side. Every function, method and constructor returns a `Promise`, `initialize()` does too, and the app awaits `uniffiInitAsync()` before its first call. The flavor decides where the work runs.
 
 ```toml
 [bindings.typescript]
 asyncDelivery = true
 ```
 
-It implies `forceAsync = true`: every function, method and constructor returns a `Promise`, and `initialize()` does too. A `forceAsync` list alongside it is an error. `wasm2` is the only flavor that accepts it today; `jsi`, `jsi2`, `wasm` and `napi` reject it.
+It implies `forceAsync = true`; a `forceAsync` list alongside it is an error. So every method of a callback interface or a `[Trait, WithForeign]` interface must be `async fn` in Rust: generation fails otherwise, and names the methods. `forceAsync` alone moves nothing: only `asyncDelivery` changes where a call runs.
 
-`--async` on `ubrn generate wasm2 bindings` turns the same setting on. To generate sync and async bindings from one `uniffi.toml`, leave `asyncDelivery` out of the file and pass `--async` for the async build; the flag cannot turn off an `asyncDelivery = true` in the file.
+`jsi2` and `wasm2` accept it; `jsi`, `wasm` and `napi` reject it. The transports are:
+
+- `wasm2`: a player behind a port, on another JS thread or in another process. That is the wasm player in a worker, behind `@ubjs/worker`, or a native library under `@ubjs/node` or [`@ubjs/electron`](electron.md).
+- `jsi2`: a native thread, `ubrn-player`, in the same runtime, sharing your JS engine. Calls run there in the order you made them. They *run* in order; Promises from different namespaces may settle in either order. See [the `jsi2` guide](jsi2.md#every-call-off-the-js-thread-asyncdelivery).
+
+`--async` on `ubrn generate wasm2 bindings`, `ubrn generate jsi2 bindings`, `ubrn generate jsi2 all` and `ubrn build jsi2 <platform> --and-generate` turns it on for every crate. To generate sync and async bindings from one `uniffi.toml`, leave `asyncDelivery` out of the file and pass `--async` for the async build; the flag cannot turn off an `asyncDelivery = true` in the file.
+
+Put the key in each crate's own `uniffi.toml`. The file that `bindings.uniffiToml` names in `ubrn.config.yaml` does not reach the TypeScript, so a library built from several UniFFI crates either sets it in every crate or passes `--async`. On `jsi2`, every crate sets it or none does; generation fails otherwise, and names the crates without it.
 
 ```admonish info
-Two things stay synchronous on the calling side: allocating a buffer for arguments (the sender owns it) and cloning an object handle for an argument. uniffi's clone returns the handle it was given, and a message port delivers in order, so the clone is posted and the handle used at once.
+Allocating a buffer for arguments and converting strings stay synchronous on the calling side. Cloning an object handle for an argument is posted, not awaited: uniffi's clone returns the handle it was given, and both transports deliver in order, so the handle is used at once and the clone lands before the call that uses it.
 ```
 
-When every namespace has async delivery, as `--async` gives, the bindings get two more files beside `index.ts`. `index.port.ts` re-exports every namespace and exports `uniffiInitAsync(port)`, which connects them all to the player through one port. `player-definitions.ts` exports the library's merged `PLAYER_DEFINITIONS`, for the receiver on the far side:
+On `wasm2`, when every namespace has async delivery, as `--async` gives, the bindings get two more files beside `index.ts`. `index.port.ts` re-exports every namespace and exports `uniffiInitAsync(port)`, which connects them all to the player through one port. `player-definitions.ts` exports the library's merged `PLAYER_DEFINITIONS`, for the receiver on the far side:
 
 ```ts
 // In the worker
@@ -130,6 +137,8 @@ await uniffiInitAsync(port);
 The `uniffiInitAsync` in `index.ts` opens the wasm where it runs instead. `index.port.ts` imports no wasm runtime, so a page that uses it bundles no player.
 
 A library needs one port however many namespaces it has. A method call clones its object's handle on the port of the namespace that defines the object, ahead of the call and without waiting. Message ports keep order only within a port, so with a port per namespace a call to another namespace's function can overtake the clone, and Rust frees an object the page still holds.
+
+`jsi2` writes neither file. Its `uniffiInitAsync()` takes no argument and is exported from `index.ts`.
 
 ### Logging the FFI
 
