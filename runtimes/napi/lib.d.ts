@@ -15,7 +15,7 @@ export {
   type ResolveLibPathOptions,
 } from "./typescript/dist/resolve-lib.js";
 
-/** What @ubjs/wasm's registerSync returns; structurally @ubjs/worker's RegisteredPlayer. */
+/** What register() returns: @ubjs/core's RegisteredPlayer, the type @ubjs/wasm's registerSync and @ubjs/worker use too. */
 export type NativeModuleInterface = RegisteredPlayer;
 
 /** A table for register(). A library with no callbacks or no structs may leave them out. */
