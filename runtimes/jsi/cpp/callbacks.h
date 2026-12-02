@@ -221,11 +221,19 @@ struct ModuleCallbackInfo {
     jsThreadId = thread;
   }
 
-  // The host core drives this module's async calls with, or null when it has
-  // none. Leaked, unlike this info: a late continuation can reach it after
-  // the runtime is gone. Made once the runtime is bound, so it copies a real
-  // invoker and the module's abort state.
+  // The host core drives this module's async calls with, and whose queue its
+  // posted calls settle through; null when it has neither. Leaked, unlike this
+  // info: a late continuation can reach it after the runtime is gone. Made once
+  // the runtime is bound, so it copies a real invoker and the module's abort
+  // state.
   ubrn_futures::FutureHostState *futureHost = nullptr;
+
+  // Set from the definitions' `asyncDelivery` key at registration: every export
+  // then posts its call to the player thread and returns a Promise, and every
+  // function-pointer call, such as a foreign future's `complete`, is posted
+  // there too. Absent in tables from older bindings, which so keep calling on
+  // the JS thread.
+  bool asyncDelivery = false;
 
   std::map<std::string, CallbackShape> callbacks; // callback name -> shape
   std::map<std::string, StructLayout>

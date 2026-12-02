@@ -7,6 +7,8 @@
 
 #include <atomic>
 
+#include "futures.h"
+
 namespace ubrn_cb {
 
 // ---------------------------------------------------------------------------
@@ -296,6 +298,33 @@ public:
 // more than one JS runtime, each on its own thread.
 std::atomic<uint64_t> g_nextTrampolineId{1};
 
+// One function-pointer call, such as a foreign future's `complete`, posted to
+// the player thread under `asyncDelivery`. It owns a copy of everything the
+// call reads, so it can run after the runtime that made it has gone.
+struct PostedFnPointerCall {
+  ubrn_futures::PostedLiveToken live;
+  UbrnJsiModule *module = nullptr;
+  std::string name;
+  const void *fnPtr = nullptr;
+  std::vector<uint8_t> blob;
+  std::vector<size_t> sizes;
+};
+
+// Makes a posted function-pointer call, on the player thread. The player thread
+// calls this through Rust's extern "C" task pointer, so nothing may unwind out
+// of it. The wrapper already checked the name and built the blob, so the call
+// cannot fail, and nothing waits to hear if it did.
+extern "C" void runPostedFnPointerCall(void *data) {
+  std::unique_ptr<PostedFnPointerCall> task(
+      static_cast<PostedFnPointerCall *>(data));
+  try {
+    ubrn_jsi_call_callback_ptr(task->module, task->name.c_str(), task->fnPtr,
+                               task->blob.data(), task->sizes.data(),
+                               task->sizes.size());
+  } catch (...) {
+  }
+}
+
 // Wrap an incoming Rust fn pointer as a callable JS function: when JS calls it,
 // each arg is marshalled to C bytes and the fn ptr is invoked through core's
 // ubrn_jsi_call_callback_ptr. Ports marshal.rs::create_fn_pointer_wrapper.
@@ -333,6 +362,22 @@ jsi::Value makeFnPointerWrapper(jsi::Runtime &rt, UbrnJsiModule *module,
               marshalArgToBytes(rt, module, *infoPtr, (*argTypes)[i], args[i]);
           sizes[i] = chunk.size();
           blob.insert(blob.end(), chunk.begin(), chunk.end());
+        }
+        if (infoPtr->asyncDelivery) {
+          // Posted, not made here: lowering a returned object already queued
+          // its `clone` on the player thread, and a `complete` made here could
+          // hand Rust the handle before that clone lands. A sync callback's
+          // return has no such post to wait behind; it is safe only because
+          // the bindgen refuses a sync callback method under `asyncDelivery`.
+          auto task = std::make_unique<PostedFnPointerCall>();
+          task->module = module;
+          task->name = cbName;
+          task->fnPtr = fnPtr;
+          task->blob = std::move(blob);
+          task->sizes = std::move(sizes);
+          ubrn_jsi_player_thread_schedule(runPostedFnPointerCall,
+                                          task.release(), nullptr);
+          return jsi::Value::undefined();
         }
         int rc = ubrn_jsi_call_callback_ptr(module, cbName.c_str(), fnPtr,
                                             blob.data(), sizes.data(), nArgs);
