@@ -122,3 +122,12 @@ pub fn fail_flat() -> Result<(), FlatError> {
 pub async fn fail_rich_async(code: i32) -> Result<(), EchoError> {
     Err(EchoError::Code { code })
 }
+
+// Trivial calls for timing a call's round trip, where the work is nothing.
+#[uniffi::export]
+pub fn noop() {}
+
+#[uniffi::export]
+pub fn add_u32(a: u32, b: u32) -> u32 {
+    a.wrapping_add(b)
+}
