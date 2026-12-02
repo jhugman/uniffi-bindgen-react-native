@@ -9,4 +9,7 @@ ubrn_macros::build_foreign_language_testcases! {
     "tests/bindings/test_async_timing.ts" => [Napi, Wasm2],
     // AsyncJsi2 only: it pins where and how jsi2 runs calls under asyncDelivery.
     "tests/bindings/test_player_thread_delivery_async.ts" => [AsyncJsi2],
+    // AsyncJsi2 only: it pins the player thread watchdog's line for a posted
+    // export and an async body.
+    "tests/bindings/test_player_thread_watchdog_async.ts" => [AsyncJsi2],
 }
