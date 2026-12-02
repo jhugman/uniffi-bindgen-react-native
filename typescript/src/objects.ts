@@ -101,11 +101,11 @@ export class FfiConverterObjectWithCallbacks<T> extends FfiConverterObject<T> {
     super(factory);
   }
 
-  lower(value: T, alloc: RustBufferAllocator): UniffiHandle {
+  protected lowerHandle(value: T): UniffiHandle {
     // Rust-backed objects are lowered as raw Arc pointers (even numbers).
     // TS-implemented objects are inserted into the handleMap as foreign handles (odd numbers).
     if (this.factory.isConcreteType(value)) {
-      return super.lower(value, alloc);
+      return super.lowerHandle(value);
     }
     return this.handleMap.insert(value);
   }
