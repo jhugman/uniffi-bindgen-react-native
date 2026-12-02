@@ -55,6 +55,13 @@ starting it: the body may run at the same time as them.
 Don't hold a Rust lock across a callback into JS if a sync call also takes that
 lock. The body waits for JS, JS waits for the lock, and neither moves.
 
+If one call holds the thread for 5 s, ubrn logs `ubrn-player: <call> has run
+for 5 s with <M> tasks queued behind it…`, and once more at 30 s. The line goes
+to logcat under the tag `ubrn` on Android, and to the unified log on iOS, where
+Console.app shows it; search for `ubrn-player`. It ends by naming the section
+of this guide to read: this one when nothing is queued behind the call, since
+the wait is then most likely on the JS thread.
+
 On a reload, async calls still in flight never settle, a body waiting on a
 callback is released, and the thread goes on to serve the next runtime. Until
 the next start registers the library again, the old runtime's callbacks return
@@ -104,7 +111,10 @@ does.
 One rule: nothing that runs on the player thread may block on a lock, a channel
 or a future that an async call's body or a JS async callback must advance. Both
 run on the player thread, so the wait deadlocks it, and a reload does not free
-it. Make the export async and `await`, or spawn the work onto your own runtime.
+it. The [warning](#where-async-work-runs) ubrn logs after 5 s names this
+section when tasks are queued behind the stuck call; if it never clears, this
+rule is why. Make the export async and `await`, or spawn the work onto your own
+runtime.
 
 This is stricter than `forceAsync`. A foreign future's `complete`, which hands a
 JS async callback's result to Rust, now waits its turn on the player thread
