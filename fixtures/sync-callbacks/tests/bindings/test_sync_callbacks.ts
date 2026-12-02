@@ -9,6 +9,7 @@
 
 import syncCallbacks, {
   callDelete,
+  callDeleteInRecord,
   ComplexError,
   EventListener,
   EventSource,
@@ -258,6 +259,11 @@ async function testToMax(max: number, t: AsyncAsserts) {
 test("Reserved C++ keyword callback methods work end-to-end", (t) => {
   const listener = new KeywordListenerImpl();
   t.assertEqual(callDelete(listener, "abc"), "deleted:abc");
+});
+
+test("Foreign trait objects nested in a record reach Rust", (t) => {
+  const listener = new KeywordListenerImpl();
+  t.assertEqual(callDeleteInRecord({ listener }, "abc"), "deleted:abc");
 });
 
 // A TypeScript implementation of the Getters trait, exercising the foreign implementation path.
