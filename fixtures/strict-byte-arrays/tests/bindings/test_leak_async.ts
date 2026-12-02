@@ -9,6 +9,7 @@
 // To run:
 //   cargo test -p uniffi-fixture-strict-byte-arrays -- async_wasm::test_leak
 //   cargo test -p uniffi-fixture-strict-byte-arrays -- async_napi::test_leak
+//   cargo test -p uniffi-fixture-strict-byte-arrays -- async_jsi2::test_leak
 import {
   measureBytes,
   liveBigAllocCount,

@@ -9,8 +9,8 @@
 // answer, so no case takes a leak check, and none registers a vtable on its
 // own channel. The objects a closed channel leaves in Rust are the rule, not
 // a leak: Rust keeps every object the page did not free until the far end
-// ends. Only the channels close, so the direct players report every case not
-// applicable.
+// ends. Only the channels close, so every case needs `channel`, and the
+// direct players report each not applicable.
 import type { ChannelContext } from "@/conformance";
 import { defineCase, runRung } from "@/conformance";
 import { allocated, same, utf8, waitUntil } from "@/conformance-support";
@@ -57,7 +57,7 @@ defineCase({
   id: "r13.calls-after-close",
   rule: "After close(), every call, constructors, frees, clones and async entries included, rejects with an error named ChannelClosedError and throws nothing synchronously. rustbuffer_alloc and rustbuffer_free still work, and a second close() does nothing.",
   profiles: ASYNC,
-  needs: [],
+  needs: ["channel"],
   async run(t) {
     const ch = await t.openChannel();
     // Every read goes through `ch`: on async-wasm its Worker has its own
@@ -103,7 +103,7 @@ defineCase({
   id: "r13.close-rejects-in-flight",
   rule: "close() rejects every call in flight with ChannelClosedError, async entries, ordinary calls and frees alike. It cancels an async entry in the far end, which drops its future.",
   profiles: ASYNC,
-  needs: [],
+  needs: ["channel"],
   async run(t) {
     // First, so that a hung open names itself.
     const ch = await t.openChannel();

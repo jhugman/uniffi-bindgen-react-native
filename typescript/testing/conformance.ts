@@ -11,7 +11,7 @@ import type { RegisteredPlayer } from "../src/player";
 import { Asserts } from "./asserts";
 
 export type Profile = "sync" | "async";
-export type Capability = "threads" | "unwind";
+export type Capability = "threads" | "unwind" | "channel";
 
 /** The shape generated code's `UniffiFinalizationRegistry` has. */
 export interface FinalizationRegistryLike<T> {

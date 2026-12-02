@@ -6,6 +6,7 @@
 // To run:
 //   cargo test -p uniffi-fixture-ext-types -- async_wasm
 //   cargo test -p uniffi-fixture-ext-types -- async_napi
+//   cargo test -p uniffi-fixture-ext-types -- async_jsi2
 
 import { asyncTest } from "@/asserts";
 

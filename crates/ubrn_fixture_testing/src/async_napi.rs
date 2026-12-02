@@ -45,7 +45,12 @@ fn run_rung(
     crate::async_wasm::write_worker_files(&ts_dir, worker_source(&cdylib));
     conformance::write_host_module(
         &ts_dir,
-        &crate::async_wasm::channel_host("async-napi", "[\"threads\", \"unwind\"]", false, filter),
+        &crate::async_wasm::channel_host(
+            "async-napi",
+            "[\"channel\", \"threads\", \"unwind\"]",
+            false,
+            filter,
+        ),
     );
     let _tsconfig_guard = crate::CleanupFile::new(crate::write_fixture_tsconfig(
         &fixture_dir,

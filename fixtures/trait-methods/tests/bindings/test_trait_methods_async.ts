@@ -6,6 +6,7 @@
 // To run:
 //   cargo test -p uniffi-fixture-trait-methods -- async_wasm
 //   cargo test -p uniffi-fixture-trait-methods -- async_napi
+//   cargo test -p uniffi-fixture-trait-methods -- async_jsi2
 
 import {
   TraitMethods,

@@ -38,7 +38,10 @@ fn run_rung(
     let _lock = crate::lock_fixture();
     let p = crate::wasm2::prepare(crate_name, target_tmpdir, crate::Flavor::AsyncWasm);
     write_worker_files(&p.ts_dir, worker_source(&p.ts_dir, &p.lib_stem));
-    conformance::write_host_module(&p.ts_dir, &channel_host("async-wasm", "[]", true, filter));
+    conformance::write_host_module(
+        &p.ts_dir,
+        &channel_host("async-wasm", "[\"channel\"]", true, filter),
+    );
     let _tsconfig_guard = crate::CleanupFile::new(crate::write_fixture_tsconfig(
         &p.fixture_dir,
         crate::Flavor::AsyncWasm,

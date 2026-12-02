@@ -6,6 +6,7 @@
 // To run:
 //   cargo test -p uniffi-fixture-value-type-methods -- async_wasm
 //   cargo test -p uniffi-fixture-value-type-methods -- async_napi
+//   cargo test -p uniffi-fixture-value-type-methods -- async_jsi2
 
 import { Point, Direction, Shape } from "@/generated/uniffi_value_type_methods";
 import { asyncTest } from "@/asserts";

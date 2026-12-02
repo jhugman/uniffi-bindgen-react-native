@@ -6,6 +6,7 @@
 // To run:
 //   cargo test -p uniffi-fixture-async-traits -- async_wasm
 //   cargo test -p uniffi-fixture-async-traits -- async_napi
+//   cargo test -p uniffi-fixture-async-traits -- async_jsi2
 
 import { getSayAfterTraits } from "@/generated/async_traits";
 import { asyncTest } from "@/asserts";

@@ -14,7 +14,10 @@ use ubrn_testing::timer::{TimerFuture, TimerService};
 use std::{
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -244,6 +247,109 @@ pub enum AsyncError {
 #[cfg_attr(not(target_arch = "wasm32"), uniffi::export(async_runtime = "tokio"))]
 pub async fn use_shared_resource(options: SharedResourceOptions) -> Result<(), AsyncError> {
     acquire_with_timeout(options).await
+}
+
+// Sync exports for pinning where and in what order a player runs calls. None
+// of them runs on wasm32 with a blocking body: `block_ms` and
+// `set_step_slowly` are never called there.
+
+static STEP: AtomicU32 = AtomicU32::new(0);
+// Apart from STEP, so a test can tell whether one particular call reached the
+// library.
+static MARK: AtomicU32 = AtomicU32::new(0);
+
+#[uniffi::export]
+pub fn set_step(n: u32) {
+    STEP.store(n, Ordering::SeqCst);
+}
+
+/// Sleeps before it stores, so an executor that ran calls concurrently would
+/// let the next `step_is` overtake it.
+#[uniffi::export]
+pub fn set_step_slowly(n: u32) {
+    std::thread::sleep(Duration::from_millis(2));
+    STEP.store(n, Ordering::SeqCst);
+}
+
+#[uniffi::export]
+pub fn step_is(n: u32) -> bool {
+    STEP.load(Ordering::SeqCst) == n
+}
+
+#[uniffi::export]
+pub fn mark(n: u32) {
+    MARK.store(n, Ordering::SeqCst);
+}
+
+#[uniffi::export]
+pub fn marked() -> u32 {
+    MARK.load(Ordering::SeqCst)
+}
+
+#[uniffi::export]
+pub fn echo_u32(v: u32) -> u32 {
+    v
+}
+
+#[uniffi::export]
+pub fn echo_bytes(v: Vec<u8>) -> Vec<u8> {
+    v
+}
+
+#[uniffi::export]
+pub fn fail_sync(do_fail: bool) -> Result<u32, MyError> {
+    if do_fail {
+        Err(MyError::Foo)
+    } else {
+        Ok(0)
+    }
+}
+
+/// Holds whichever thread runs it, so calls posted after it queue up.
+#[uniffi::export]
+pub fn block_ms(ms: u32) {
+    std::thread::sleep(Duration::from_millis(ms.into()));
+}
+
+/// The calling thread's `ThreadId`, never its name: this cdylib links its own
+/// copy of std, which spawned neither the player thread nor the JS thread, so
+/// it sees both as unnamed. Ids are stable per thread, so labels compare.
+#[uniffi::export]
+pub fn current_thread_label() -> String {
+    format!("{:?}", std::thread::current().id())
+}
+
+#[uniffi::export]
+pub async fn body_thread_label() -> String {
+    current_thread_label()
+}
+
+/// A sync call whose argument lowers through the object's `clonePointer`:
+/// every `Megaphone` method is async.
+#[uniffi::export]
+pub fn touch_megaphone(_m: Arc<Megaphone>) -> u32 {
+    1
+}
+
+/// The step its body sees, so a test can tell which calls ran before it.
+#[uniffi::export]
+pub async fn step_async() -> u32 {
+    STEP.load(Ordering::SeqCst)
+}
+
+/// A `u32` whose lift ignores the value and records the step instead. uniffi
+/// lifts an async function's arguments in its start export, before the future
+/// exists, so the probe tells when the start ran, not when the body did.
+pub struct StepProbe(u32);
+
+uniffi::custom_type!(StepProbe, u32, {
+    lower: |p| p.0,
+    try_lift: |_value| Ok(StepProbe(STEP.load(Ordering::SeqCst))),
+});
+
+#[uniffi::export]
+pub async fn step_seen_at_lift(p: StepProbe) -> u32 {
+    p.0
 }
 
 uniffi::include_scaffolding!("async-calls");

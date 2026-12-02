@@ -5,6 +5,8 @@
  */
 ubrn_macros::build_foreign_language_testcases! {
     "tests/bindings/test_async_calls.ts" => [Jsi, Wasm, Napi, Wasm2, Jsi2],
-    "tests/bindings/test_async_calls_async.ts" => [AsyncWasm, AsyncNapi, AsyncElectron],
+    "tests/bindings/test_async_calls_async.ts" => [AsyncWasm, AsyncNapi, AsyncElectron, AsyncJsi2],
     "tests/bindings/test_async_timing.ts" => [Napi, Wasm2],
+    // AsyncJsi2 only: it pins where and how jsi2 runs calls under asyncDelivery.
+    "tests/bindings/test_player_thread_delivery_async.ts" => [AsyncJsi2],
 }

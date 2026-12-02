@@ -4,16 +4,16 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
 ubrn_macros::build_conformance_testcases! {
-    "tests/bindings/r01_scalars.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
-    "tests/bindings/r02_buffers.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
-    "tests/bindings/r03_errors.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
-    "tests/bindings/r04_handles.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
-    "tests/bindings/r05_vtables.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
-    "tests/bindings/r08_async_calls.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
-    "tests/bindings/r09_cancel.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
-    "tests/bindings/r10_threads.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
-    "tests/bindings/r12_finalizers.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
-    "tests/bindings/r13_close.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
+    "tests/bindings/r01_scalars.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi, AsyncJsi2],
+    "tests/bindings/r02_buffers.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi, AsyncJsi2],
+    "tests/bindings/r03_errors.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi, AsyncJsi2],
+    "tests/bindings/r04_handles.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi, AsyncJsi2],
+    "tests/bindings/r05_vtables.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi, AsyncJsi2],
+    "tests/bindings/r08_async_calls.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi, AsyncJsi2],
+    "tests/bindings/r09_cancel.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi, AsyncJsi2],
+    "tests/bindings/r10_threads.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi, AsyncJsi2],
+    "tests/bindings/r12_finalizers.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi, AsyncJsi2],
+    "tests/bindings/r13_close.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi, AsyncJsi2],
 }
 
 // A suite that cannot fail proves nothing, so each flavour runs a script
@@ -50,5 +50,5 @@ mod selftest {
         )*};
     }
 
-    selftests!(napi, wasm2, jsi2, async_wasm, async_napi);
+    selftests!(napi, wasm2, jsi2, async_wasm, async_napi, async_jsi2);
 }
