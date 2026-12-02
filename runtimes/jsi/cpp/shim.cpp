@@ -7,10 +7,12 @@
 #include <jsi/jsi.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -401,6 +403,56 @@ buildModuleObject(jsi::Runtime &rt, UbrnJsiModule *handle,
 // below does is invisible from the runtime that replaces it, so this is the
 // only way a test can prove the trigger fired at all.
 std::atomic<uint64_t> g_rootTeardowns{0};
+
+// Lines the player thread's watchdog has reported since
+// `uniffi.$playerThreadWatchdogLines()` last drained them, once
+// `uniffi.$playerThreadWatchdogForTesting` sent them here. Never freed: the
+// watchdog thread may report during exit, after static destructors have run.
+struct WatchdogLines {
+  std::mutex mutex;
+  std::vector<std::string> lines;
+};
+
+WatchdogLines *watchdogLines() {
+  static WatchdogLines *store = new WatchdogLines;
+  return store;
+}
+
+// The seam is reachable from any JS, so the store is bounded: lines past this
+// many, with nobody draining them, are dropped.
+constexpr size_t kMaxWatchdogLines = 64;
+
+// Called from Rust on the watchdog thread, so nothing may unwind out of it.
+// Rust has already sent the line to the platform sink.
+extern "C" void captureWatchdogLine(const char *line, const void *userData) {
+  try {
+    auto *store = static_cast<WatchdogLines *>(const_cast<void *>(userData));
+    std::lock_guard<std::mutex> lock(store->mutex);
+    if (store->lines.size() < kMaxWatchdogLines) {
+      store->lines.emplace_back(line);
+    }
+  } catch (...) {
+  }
+}
+
+// The watchdog's production thresholds, FIRST_REPORT and SECOND_REPORT in
+// core, which the seam restores when called with no arguments.
+constexpr uint64_t kWatchdogFirstMs = 5000;
+constexpr uint64_t kWatchdogSecondMs = 30000;
+
+// Argument `i` of the watchdog's test seam, in milliseconds. Reachable from
+// any JS, so one argument alone throws, and so does a number outside
+// [0, 2^53), since converting one to uint64_t is undefined behaviour.
+uint64_t watchdogMs(jsi::Runtime &rt, const jsi::Value *args, size_t count,
+                    size_t i) {
+  double ms = i < count && args[i].isNumber() ? args[i].getNumber() : -1;
+  if (!std::isfinite(ms) || ms < 0 || ms >= 9007199254740992.0) {
+    throw jsi::JSError(rt, "uniffi jsi player: $playerThreadWatchdogForTesting "
+                           "takes two millisecond counts in [0, 2^53), or "
+                           "no arguments");
+  }
+  return (uint64_t)ms;
+}
 
 // The `uniffi` global.
 //
@@ -899,6 +951,45 @@ jsi::Value UniffiPlayerRoot::get(jsi::Runtime &rt,
   }
   if (prop == "$teardownCount") {
     return jsi::Value((double)g_rootTeardowns.load(std::memory_order_relaxed));
+  }
+  // Diagnostics only, like `$teardownCount`; codegen never calls them. The
+  // first lowers the watchdog's thresholds and captures its lines for the
+  // whole process, since there is one player thread; with no arguments it
+  // puts both back as they were.
+  if (prop == "$playerThreadWatchdogForTesting") {
+    return jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "$playerThreadWatchdogForTesting"), 2,
+        [](jsi::Runtime &rt, const jsi::Value &, const jsi::Value *args,
+           size_t count) -> jsi::Value {
+          if (count == 0) {
+            ubrn_jsi_player_thread_watchdog_for_testing(
+                kWatchdogFirstMs, kWatchdogSecondMs, nullptr, nullptr);
+            return jsi::Value::undefined();
+          }
+          ubrn_jsi_player_thread_watchdog_for_testing(
+              watchdogMs(rt, args, count, 0), watchdogMs(rt, args, count, 1),
+              captureWatchdogLine, watchdogLines());
+          return jsi::Value::undefined();
+        });
+  }
+  if (prop == "$playerThreadWatchdogLines") {
+    return jsi::Function::createFromHostFunction(
+        rt, jsi::PropNameID::forAscii(rt, "$playerThreadWatchdogLines"), 0,
+        [](jsi::Runtime &rt, const jsi::Value &, const jsi::Value *,
+           size_t) -> jsi::Value {
+          std::vector<std::string> lines;
+          {
+            auto *store = watchdogLines();
+            std::lock_guard<std::mutex> lock(store->mutex);
+            lines.swap(store->lines);
+          }
+          jsi::Array out(rt, lines.size());
+          for (size_t i = 0; i < lines.size(); i++) {
+            out.setValueAtIndex(rt, i,
+                                jsi::String::createFromUtf8(rt, lines[i]));
+          }
+          return jsi::Value(rt, out);
+        });
   }
   return jsi::Value::undefined();
 }
