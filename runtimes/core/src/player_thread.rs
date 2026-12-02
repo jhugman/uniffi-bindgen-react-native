@@ -18,13 +18,21 @@
 //! Tasks are `extern "C"`, so a panic in one aborts the process rather than
 //! unwinding into this loop. The thread never dies quietly, which would leave
 //! every later call unsettled.
+//!
+//! A watchdog logs a task that holds the player thread past 5 s and 30 s,
+//! naming it, since Rust code on the player thread that waits for work queued
+//! behind it otherwise hangs silently. It is on in every build: core ships
+//! prebuilt, so an app's debug build never recompiles it.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 use std::thread;
+use std::time::Duration;
 
 use crate::future_driver::{FutureCompleteFn, FutureHost, FutureTaskFn};
+use crate::watchdog::{Watchdog, WatchdogSink, FIRST_REPORT, SECOND_REPORT, WATCHDOG_THREAD_NAME};
 
 pub const PLAYER_THREAD_NAME: &str = "ubrn-player";
 
@@ -37,6 +45,14 @@ const PLAYER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 type Task = (FutureTaskFn, usize);
 
 static PLAYER_THREAD: OnceLock<Sender<Task>> = OnceLock::new();
+static WATCHDOG: Watchdog = Watchdog::new(FIRST_REPORT, SECOND_REPORT, None);
+
+thread_local! {
+    // Clippy misreads this `const` initializer on targets without native
+    // thread-locals, such as Android.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static ON_PLAYER_THREAD: Cell<bool> = const { Cell::new(false) };
+}
 
 /// A [`FutureScheduleFn`](crate::FutureScheduleFn) that queues the task at the
 /// back of the player thread's FIFO. It never blocks and never runs the task
@@ -47,10 +63,37 @@ pub extern "C" fn player_thread_schedule(
     task_data: *mut c_void,
     _host_data: *const c_void,
 ) {
-    PLAYER_THREAD
-        .get_or_init(start_player_thread)
+    let player_thread = PLAYER_THREAD.get_or_init(start_player_thread);
+    // Before the send, or the player thread could begin the task first.
+    WATCHDOG.enqueued();
+    player_thread
         .send((task, task_data as usize))
         .expect("the ubrn-player thread never exits");
+}
+
+/// Names the task the player thread is running, for the watchdog's line. The
+/// label is copied. Does nothing on any other thread.
+pub fn label_current_task(label: &str) {
+    if ON_PLAYER_THREAD.with(Cell::get) {
+        WATCHDOG.label(label);
+    }
+}
+
+/// For tests: sets the watchdog's thresholds and sink for the whole process.
+/// `None` restores the platform sink.
+#[doc(hidden)]
+pub fn watchdog_for_testing(first: Duration, second: Duration, sink: Option<WatchdogSink>) {
+    WATCHDOG.set_for_testing(first, second, sink);
+}
+
+#[cfg(test)]
+pub(crate) fn running_label() -> Option<String> {
+    WATCHDOG.running_label()
+}
+
+#[cfg(test)]
+pub(crate) fn queued() -> usize {
+    WATCHDOG.queued()
 }
 
 /// A host whose tasks run on the player thread, reporting to `on_complete`
@@ -71,9 +114,19 @@ fn start_player_thread() -> Sender<Task> {
         .stack_size(PLAYER_THREAD_STACK_SIZE)
         .spawn(move || {
             set_player_thread_priority();
+            // Spawned here so it inherits the player thread's priority, not the
+            // JS thread's.
+            let _ = thread::Builder::new()
+                .name(WATCHDOG_THREAD_NAME.into())
+                .spawn(|| WATCHDOG.monitor());
+            ON_PLAYER_THREAD.with(|on| on.set(true));
             for (task, task_data) in rx {
-                let _pool = AutoreleasePool::push();
-                task(task_data as *mut c_void);
+                WATCHDOG.begin();
+                {
+                    let _pool = AutoreleasePool::push();
+                    task(task_data as *mut c_void);
+                }
+                WATCHDOG.end();
             }
         })
         .expect("spawn the ubrn-player thread");
@@ -253,7 +306,59 @@ mod tests {
     }
 
     #[test]
-    fn the_player_has_an_8_mib_stack() {
+    fn labels_name_only_the_task_on_the_player_thread_and_queued_tasks_are_counted() {
+        /// Restores the production thresholds and sink, even while unwinding,
+        /// so a failure here leaves no other test on lowered ones.
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                watchdog_for_testing(FIRST_REPORT, SECOND_REPORT, None);
+            }
+        }
+        let (started_tx, started_rx) = mpsc::channel();
+        // Declared before `_restore`, so it drops after: restore, then release.
+        let (release, release_rx) = mpsc::channel::<()>();
+        let _restore = Restore;
+        run_on_player_thread(move || {
+            label_current_task("p5-mine");
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.recv_timeout(WAIT).expect("the task starts");
+
+        label_current_task("p5-intruder");
+        // Other tests share the player thread, but nothing leaves the FIFO
+        // while this task holds it.
+        let q0 = queued();
+        (0..3).for_each(|_| run_on_player_thread(|| {}));
+        assert_eq!(running_label().as_deref(), Some("p5-mine"));
+        let d = queued().wrapping_sub(q0);
+        assert!((3..1 << 32).contains(&d), "{q0} +{d}");
+
+        let secs = Duration::from_secs;
+        assert_eq!(WATCHDOG.thresholds(), (secs(5), secs(30)));
+        let (tx, rx) = mpsc::channel();
+        // `try_running_label`, so a monitor that called this with its lock held fails, not hangs.
+        let capture: WatchdogSink = Arc::new(move |line: &str| {
+            let name = thread::current().name().map(String::from);
+            let _ = tx.send((name, WATCHDOG.try_running_label(), line.to_string()));
+        });
+        watchdog_for_testing(Duration::from_millis(50), secs(60), Some(capture));
+        let (name, label, line) = rx.recv_timeout(WAIT).expect("a report");
+        assert_eq!(name.as_deref(), Some("ubrn-watchdog"));
+        assert_eq!(label, Ok(Some("p5-mine".to_string())));
+        assert!(
+            line.starts_with("ubrn-player: p5-mine has run for 0 s"),
+            "{line}"
+        );
+        // The second point is 60 s off, so a second line means a second monitor.
+        let again = rx.recv_timeout(Duration::from_millis(300));
+        assert!(again.is_err(), "{again:?}");
+        drop(release);
+    }
+
+    #[test]
+    fn the_player_thread_has_an_8_mib_stack() {
         let (tx, rx) = mpsc::channel();
         run_on_player_thread(move || {
             // By reference: `black_box(buf)` would move the array, and a debug
