@@ -317,6 +317,24 @@ void ubrn_jsi_completion_queue_push(UbrnCompletionQueue* q, UbrnFutureTaskFn tas
 // task pushed meanwhile asks for a drain of its own. NULL is a no-op.
 void ubrn_jsi_completion_queue_drain(UbrnCompletionQueue* q);
 
+// --- Player thread watchdog --------------------------------------------------
+
+// Names the task ubrn-player is running, for the line the watchdog logs when a
+// task overruns. The label is copied, so it need be valid only during the call.
+// NULL, or a call on any other thread, does nothing.
+void ubrn_jsi_player_thread_label_task(const char* label);
+
+// Receives one watchdog line, on the ubrn-watchdog thread. `line` is
+// valid only during the call.
+typedef void (*UbrnWatchdogSinkFn)(const char* line, const void* user_data);
+
+// For tests only, and it changes the whole process: sets the watchdog's
+// thresholds and sends each line to sink(line, user_data) as well as to the
+// platform sink. A NULL sink leaves only the platform sink. `sink` and
+// `user_data` must stay valid for the life of the process.
+void ubrn_jsi_player_thread_watchdog_for_testing(uint64_t first_ms, uint64_t second_ms,
+                                          UbrnWatchdogSinkFn sink, const void* user_data);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

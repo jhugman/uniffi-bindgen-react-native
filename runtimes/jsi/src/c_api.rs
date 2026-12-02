@@ -24,13 +24,15 @@ use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use uniffi_runtime_core::slot;
 use uniffi_runtime_core::{
-    desc_from_name, player_thread_schedule, slot_size_align_for_name, AsyncFunctionDef,
-    CallbackDef, CompletionQueue, DispatchFn, DrainSoonFn, FfiTypeDesc, FunctionDef,
-    FutureCompleteFn, FutureHost, FutureScheduleFn, FutureTaskFn, IsJsThreadFn, Module, ModuleSpec,
-    OnJsThreadFn, RustBufferSymbols, StructDef, StructField, VTableField,
+    desc_from_name, label_current_task, player_thread_schedule, slot_size_align_for_name,
+    watchdog_for_testing, watchdog_platform_sink, AsyncFunctionDef, CallbackDef, CompletionQueue,
+    DispatchFn, DrainSoonFn, FfiTypeDesc, FunctionDef, FutureCompleteFn, FutureHost,
+    FutureScheduleFn, FutureTaskFn, IsJsThreadFn, Module, ModuleSpec, OnJsThreadFn,
+    RustBufferSymbols, StructDef, StructField, VTableField, WatchdogSink,
 };
 
 /// Build a slice from a caller-supplied array pointer + length.
@@ -1299,6 +1301,60 @@ pub extern "C" fn ubrn_jsi_player_thread_schedule(
     player_thread_schedule(task, task_data, host_data);
 }
 
+/// Names the task `ubrn-player` is running, for the watchdog's line;
+/// see [`label_current_task`]. The label is copied (lossy UTF-8), so it need
+/// be valid only during the call. NULL, or a call on any other thread, does
+/// nothing.
+///
+/// # Safety
+/// `label` must be NULL or a NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn ubrn_jsi_player_thread_label_task(label: *const c_char) {
+    if !label.is_null() {
+        // SAFETY: per this function's contract, a non-NULL `label` is a
+        // NUL-terminated C string, live for this call.
+        label_current_task(&unsafe { CStr::from_ptr(label) }.to_string_lossy());
+    }
+}
+
+/// Receives one watchdog line, valid only during the call, on the
+/// `ubrn-watchdog` thread.
+pub type UbrnWatchdogSinkFn = extern "C" fn(line: *const c_char, user_data: *const c_void);
+
+/// For tests: sets the player thread watchdog's thresholds for the whole
+/// process, and sends each line to `sink(line, user_data)` as well as to the
+/// platform sink, so a process that called this still logs where it did; a
+/// NULL `sink` leaves only the platform sink. See [`watchdog_for_testing`].
+///
+/// # Safety
+/// `sink` and `user_data` must stay valid for the life of the process: the
+/// watchdog thread may call the sink at any time after this returns.
+#[no_mangle]
+pub unsafe extern "C" fn ubrn_jsi_player_thread_watchdog_for_testing(
+    first_ms: u64,
+    second_ms: u64,
+    sink: Option<UbrnWatchdogSinkFn>,
+    user_data: *const c_void,
+) {
+    // A raw pointer is not `Send`, and the sink runs on the watchdog thread.
+    let user_data = user_data as usize;
+    let sink = sink.map(|sink| -> WatchdogSink {
+        Arc::new(move |line: &str| {
+            watchdog_platform_sink(line);
+            // A public label can carry a NUL; drop that line rather than
+            // panic on the watchdog thread.
+            if let Ok(line) = std::ffi::CString::new(line) {
+                sink(line.as_ptr(), user_data as *const c_void);
+            }
+        })
+    });
+    watchdog_for_testing(
+        Duration::from_millis(first_ms),
+        Duration::from_millis(second_ms),
+        sink,
+    );
+}
+
 /// Mirror of `ubrn_jsi.h`'s opaque `UbrnCompletionQueue`.
 pub struct UbrnCompletionQueue(CompletionQueue);
 
@@ -1596,6 +1652,10 @@ const _: () = {
         "DrainSoonFn is pointer-sized"
     );
     assert!(
+        size_of::<Option<UbrnWatchdogSinkFn>>() == PTR,
+        "WatchdogSinkFn is pointer-sized"
+    );
+    assert!(
         offset_of!(UbrnFutureHost, schedule) == 0,
         "FutureHost.schedule"
     );
@@ -1712,5 +1772,23 @@ mod tests {
             assert!(!ok, "{name} should have no return width");
             assert_eq!(size, usize::MAX);
         }
+    }
+
+    /// On the player thread a label is recorded, so a NULL one must be checked
+    /// there, not only on threads where labelling is a no-op.
+    #[test]
+    fn label_task_ignores_null_on_the_player_thread() {
+        extern "C" fn task(data: *mut c_void) {
+            // SAFETY: `data` is the boxed Sender the test below posted.
+            let tx = unsafe { Box::from_raw(data.cast::<std::sync::mpsc::Sender<()>>()) };
+            // SAFETY: NULL is explicitly permitted by the function's contract.
+            unsafe { ubrn_jsi_player_thread_label_task(std::ptr::null()) };
+            let _ = tx.send(());
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let data = Box::into_raw(Box::new(tx)).cast::<c_void>();
+        ubrn_jsi_player_thread_schedule(task, data, std::ptr::null());
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the task ran past its NULL label");
     }
 }
