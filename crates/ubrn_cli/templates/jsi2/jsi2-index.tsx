@@ -4,8 +4,9 @@
 import "@ubjs/react-native";
 
 // Load-bearing order: imports are hoisted, so the guard runs after the
-// generated index has initialized every module (checksums and vtables) but
-// before any of them opens the library, whose getters are lazy.
+// generated index has loaded every module. Without `asyncDelivery`, loading
+// has already initialized them, which opens the library; under it, nothing
+// opens the library until the app awaits `uniffiInitAsync()`.
 if (typeof (globalThis as any).uniffi === "undefined") {
   throw new Error(
     "@ubjs/react-native must be a direct dependency of the app; add it and re-run pod install",

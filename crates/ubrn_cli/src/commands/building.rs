@@ -55,15 +55,24 @@ impl BuildArgs {
 
     fn generate(&self, lib_file: Utf8PathBuf) -> Result<()> {
         eprintln!("Generating bindings and turbo module from lib file {lib_file}");
+        self.generate_command(lib_file, self.cmd.project_config()?)
+            .run()?;
+
+        self.cmd.then_build()
+    }
+
+    fn generate_command(
+        &self,
+        lib_file: Utf8PathBuf,
+        project_config: ProjectConfig,
+    ) -> GenerateAllCommand {
         GenerateAllCommand::platform_specific(
             lib_file,
-            self.cmd.project_config()?,
+            project_config,
             Platform::from(&self.cmd),
             self.cmd.native_bindings(),
         )
-        .run()?;
-
-        self.cmd.then_build()
+        .with_async_delivery(self.cmd.async_delivery())
     }
 }
 
@@ -108,6 +117,16 @@ impl BuildCmd {
             Self::Web(a) => !a.no_generate,
             #[cfg(feature = "wasm")]
             Self::Wasm2(a) => !a.no_generate,
+        }
+    }
+
+    /// Whether `--and-generate` writes bindings under `asyncDelivery`. Only
+    /// jsi2's build takes `--async`: v1's `jsi` refuses `asyncDelivery`, and
+    /// wasm2 sets it through `generate wasm2 bindings --async`.
+    pub(crate) fn async_delivery(&self) -> bool {
+        match self {
+            Self::Jsi2(j) => j.async_delivery(),
+            _ => false,
         }
     }
 
@@ -187,5 +206,37 @@ impl From<&BuildCmd> for Platform {
             #[cfg(feature = "wasm")]
             BuildCmd::Wasm2(..) => Self::Wasm2,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[clap(flatten)]
+        args: BuildArgs,
+    }
+
+    fn config() -> ProjectConfig {
+        serde_json::from_value(serde_json::json!({ "rust": { "directory": "rust/shim" } })).unwrap()
+    }
+
+    /// Without this chain, `--and-generate --async` would regenerate
+    /// synchronous bindings with no error.
+    #[test]
+    fn build_jsi2_async_reaches_the_generate_switches() {
+        let switches = |extra: &[&str]| {
+            let mut args = vec!["test", "jsi2", "ios", "--and-generate"];
+            args.extend_from_slice(extra);
+            let cli = TestCli::try_parse_from(&args).expect("clap should accept");
+            cli.args
+                .generate_command("lib.a".into(), config())
+                .switches()
+        };
+        assert!(switches(&["--async"]).async_delivery);
+        assert!(!switches(&[]).async_delivery);
     }
 }

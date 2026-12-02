@@ -69,9 +69,16 @@ const DEFINITIONS = {
     ],
     {%- endfor %}
   },
+  {%- if module.async_delivery && module.host_source == PlayerHostSource::JsiGlobal %}
+  // The shim posts every call in this table to its player thread.
+  asyncDelivery: true,
+  {%- endif %}
 }{% if module.host_source == PlayerHostSource::WasmCore %} satisfies ModuleDefinitions{% endif %};
 
-{% if module.async_delivery %}// Async delivery: the player answers over a port, so every function below returns a Promise.
+{% if module.async_delivery %}// Async delivery: every function below returns a Promise
+{%- if module.host_source == PlayerHostSource::JsiGlobal %}, except the string helpers, which stay on the JS thread.
+{%- else %}.
+{%- endif %}
 {% endif -%}
 interface NativeModuleInterface {
     {%- for func in module.typed_functions %}
@@ -80,9 +87,9 @@ interface NativeModuleInterface {
         {{- arg.name }}: {{ arg.type_name }}
         {%- if !loop.last %}, {% endif %}
       {%- endfor %}):
-      {%- if module.async_delivery || func.returns_promise %} Promise<{% else %} {% endif -%}
+      {%- if func.returns_promise %} Promise<{% else %} {% endif -%}
       {%- match func.return_type %}{% when Some with (rt) %}{{ rt }}{% when None %}void{% endmatch %}
-      {%- if module.async_delivery || func.returns_promise %}>{% endif %};
+      {%- if func.returns_promise %}>{% endif %};
   {%- endfor %}
     // Codegen call sites use these via `nativeModule().rustbuffer_alloc(...)`
     // and `nativeModule().rustbuffer_free(...)`. The runtime's registered
@@ -136,8 +143,25 @@ const getter: () => NativeModuleInterface = () => {
   return _nativeModule;
 };
 {%- when PlayerHostSource::JsiGlobal %}
+{%- if module.async_delivery %}
+// Nothing runs at import under `asyncDelivery`, so a call made before
+// `uniffiInitAsync()` would reach a library whose contract version and
+// checksums nobody has checked, and whose callbacks are not registered.
+let _initStarted = false;
+export function uniffiInitStarted() {
+  _initStarted = true;
+}
+{%- endif %}
 const getter: () => NativeModuleInterface = () => {
   if (!_nativeModule) {
+    {%- if module.async_delivery %}
+    if (!_initStarted) {
+      throw new Error(
+        "{{ module.crate_name }}: not initialised. Await `uniffiInitAsync()` " +
+        "from the generated entrypoint before calling into this module.",
+      );
+    }
+    {%- endif %}
     {#- Keep this lib_resolution match in sync with the NapiPackage arm above when a new LibResolution variant is added. #}
     {%- match module.lib_resolution %}
     {%- when Some with (resolution) %}

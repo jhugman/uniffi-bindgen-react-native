@@ -29,6 +29,11 @@ pub(crate) struct Jsi2AndroidBuildArgs {
     #[clap(flatten)]
     pub(crate) common_args: CommonBuildArgs,
 
+    /// Generate bindings whose every call runs on the player thread (sets
+    /// `asyncDelivery` for every crate); needs `--and-generate`.
+    #[clap(long = "async", requires = "and_generate")]
+    pub(crate) async_delivery: bool,
+
     /// Suppress the copying of the Rust library into the JNI library directories.
     #[clap(long = "no-jniLibs")]
     no_jni_libs: bool,

@@ -50,4 +50,43 @@ impl BuildArgs {
             Jsi2BuildCmd::Ios(i) => i.common_args.and_generate,
         }
     }
+
+    pub(crate) fn async_delivery(&self) -> bool {
+        match &self.cmd {
+            Jsi2BuildCmd::Android(a) => a.async_delivery,
+            Jsi2BuildCmd::Ios(i) => i.async_delivery,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[clap(flatten)]
+        args: BuildArgs,
+    }
+
+    #[test]
+    fn build_async_needs_and_generate() {
+        for platform in ["ios", "android"] {
+            let cli = TestCli::try_parse_from(["test", platform, "--and-generate", "--async"])
+                .unwrap_or_else(|e| panic!("{platform}: {e}"));
+            assert!(cli.args.async_delivery(), "{platform}");
+
+            let cli = TestCli::try_parse_from(["test", platform, "--and-generate"])
+                .unwrap_or_else(|e| panic!("{platform}: {e}"));
+            assert!(!cli.args.async_delivery(), "{platform}");
+
+            // `--async` shapes the bindings `--and-generate` writes; alone it
+            // would do nothing.
+            assert!(
+                TestCli::try_parse_from(["test", platform, "--async"]).is_err(),
+                "{platform}"
+            );
+        }
+    }
 }

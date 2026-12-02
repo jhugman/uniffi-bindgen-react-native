@@ -91,8 +91,8 @@ impl PlayerHostSource {
 pub(crate) struct PlayerFfiModule {
     /// Whether to suppress `@ts-nocheck` for strict type checking.
     pub strict_type_checking: bool,
-    /// Whether the player answers over a port, so the interface's functions
-    /// return `Promise<T>` instead of `T`.
+    /// Whether the player answers with promises: every export the interface
+    /// lists returns a Promise, and jsi2's table asks the shim to post each call.
     pub async_delivery: bool,
     /// The crate name. For napi, passed to `resolveLibPath` so error messages
     /// name it. For wasm2, used to build the URL for the side-by-side `.wasm`
@@ -185,18 +185,25 @@ impl PlayerFfiModule {
     /// `general::Namespace`.
     #[doc(hidden)]
     pub fn minimal_for_test(flavor: crate::AbiFlavor, async_delivery: bool) -> Self {
-        use super::super::ffi_module::{FfiArgDecl, FfiFunctionDecl};
+        use super::super::ffi_module::{FfiArgDecl, FfiFunctionDecl, TsFfiModule};
         let host_source = PlayerHostSource::for_flavor(&flavor);
         let mut functions = Vec::new();
-        let mut typed_functions = vec![FfiFunctionDecl {
+        // As the builder does: a flavor without a TextEncoder types the
+        // native string helpers, which stay synchronous.
+        let mut typed_functions = if flavor.supports_text_encoder() {
+            Vec::new()
+        } else {
+            TsFfiModule::synthetic_string_functions()
+        };
+        typed_functions.push(FfiFunctionDecl {
             name: "ubrn_uniffi_test_fn_func_add".into(),
             arguments: vec![FfiArgDecl {
                 name: "lhs".into(),
                 type_name: "number".into(),
             }],
             return_type: Some("number".into()),
-            returns_promise: false,
-        }];
+            returns_promise: async_delivery,
+        });
         if flavor.low_level_async_polling() {
             functions.push(PlayerFunctionDef {
                 name: "ubrn_uniffi_test_fn_func_sleep".into(),

@@ -13,7 +13,7 @@ export * from './{{ m.ts() }}';
 import * as {{ m.ts() }} from './{{ m.ts() }}';
 {%- endfor %}
 
-{% if flavor.supports_sync_initialization() %}
+{% if flavor.supports_sync_initialization() && !async_delivery %}
 let initialized = false;
 if (!initialized) {
   {%- for m in modules %}
@@ -23,7 +23,7 @@ if (!initialized) {
 }
 
 export async function uniffiInitAsync() { /* sync flavor: no-op */ }
-{% else %}
+{% else if flavor.is_wasm2() %}
 // The module is opened here rather than in an environment-specific entrypoint:
 // `@ubjs/wasm` resolves to its browser or node build through the
 // package's `exports` conditions, leaving this the one place that loads.
@@ -67,6 +67,33 @@ export function uniffiInitAsync(source: WasmSource): Promise<void> {
       {%- for m in modules %}
       setNativeModule_{{ m.ts() }}(wasmModule.registerSync(PLAYER_DEFINITIONS_{{ m.ts() }}));
       {% if async_delivery %}await {% endif %}{{ m.ts() }}.default.initialize();
+      {%- endfor %}
+    })();
+  }
+  return initPromise;
+}
+{% else %}
+{%- for m in modules %}
+import { uniffiInitStarted as uniffiInitStarted_{{ m.ts() }} } from './{{ m.ts_ffi() }}';
+{%- endfor %}
+
+/**
+ * Initialize every namespace: check the library's contract version and
+ * checksums, and register its callbacks. Idempotent.
+ *
+ * Under `asyncDelivery` these are calls to the library like any other, so
+ * nothing runs at import: await this before the first call into the library.
+ * A call made before it throws.
+ *
+ *     await uniffiInitAsync();
+ */
+let initPromise: Promise<void> | undefined;
+export function uniffiInitAsync(): Promise<void> {
+  if (!initPromise) {
+    initPromise = (async () => {
+      {%- for m in modules %}
+      uniffiInitStarted_{{ m.ts() }}();
+      await {{ m.ts() }}.default.initialize();
       {%- endfor %}
     })();
   }

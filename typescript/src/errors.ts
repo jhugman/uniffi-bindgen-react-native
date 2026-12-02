@@ -151,7 +151,7 @@ export const UniffiInternalError = (() => {
   class IncompatiblePlayer extends Error {
     constructor() {
       super(
-        "The registered player does not run the async poll loop: it predates these bindings, so upgrade the player package",
+        "The registered player predates these bindings: upgrade the player package to the release that generated them",
       );
     }
   }

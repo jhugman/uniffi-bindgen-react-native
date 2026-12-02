@@ -13,7 +13,7 @@ pub struct SwitchArgs {
     pub flavor: AbiFlavor,
 
     /// Generate call bodies that `await` the player, for a player that
-    /// answers over a message port. Same as `asyncDelivery = true` in
+    /// answers with promises. Same as `asyncDelivery = true` in
     /// `uniffi.toml`; it cannot turn that off.
     #[clap(long = "async")]
     pub async_delivery: bool,
@@ -133,13 +133,28 @@ impl AbiFlavor {
         matches!(self, Self::Jsi2)
     }
 
-    /// Whether this flavor initializes synchronously at module load.
+    /// Whether this flavor initializes synchronously at module load, without
+    /// `asyncDelivery`.
     ///
-    /// Sync flavors (JSI, Napi) call `initialize()` from the index.ts top
-    /// level and treat `uniffiInitAsync` as a no-op for parity. Async
-    /// flavors (Wasm) defer all initialization into `uniffiInitAsync`.
+    /// Sync flavors (JSI, Jsi2, Napi) call `initialize()` from the index.ts
+    /// top level and treat `uniffiInitAsync` as a no-op for parity. Wasm2, and
+    /// Jsi2 under `asyncDelivery`, defer all initialization into
+    /// `uniffiInitAsync`.
     pub fn supports_sync_initialization(&self) -> bool {
         matches!(self, Self::Jsi | Self::Jsi2 | Self::Napi)
+    }
+
+    /// Whether this flavor can defer initialization into a `uniffiInitAsync`
+    /// the app awaits before its first call.
+    pub fn supports_async_initialization(&self) -> bool {
+        #[cfg(feature = "wasm")]
+        {
+            matches!(self, Self::Jsi2 | Self::Wasm2)
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            matches!(self, Self::Jsi2)
+        }
     }
 
     /// Whether the bindgen emits an `index.ts` beside the per-module wrappers.
@@ -160,14 +175,15 @@ impl AbiFlavor {
         }
     }
 
-    /// Whether the generated code can `await` the player everywhere it calls it:
-    /// only a player can sit behind a port, nothing awaits at module load, and
-    /// the `TextEncoder`-less and `FinalizationRegistry`-less branches of
-    /// `StringHelperTemplate.ts` and `ObjectTemplate.ts` call it synchronously.
+    /// Whether every call the generated code makes can return a Promise: only
+    /// a player can answer with one; initialization has to wait for
+    /// `uniffiInitAsync`, because the checksums are calls too; and objects are
+    /// freed from a `FinalizationRegistry`'s JS cleanup, which can call a
+    /// `free` that returns a Promise. Jsi2's `TextEncoder`-less string
+    /// converter calls native helpers, which stay synchronous.
     pub fn supports_async_delivery(&self) -> bool {
         self.supports_player()
-            && !self.supports_sync_initialization()
-            && self.supports_text_encoder()
+            && self.supports_async_initialization()
             && self.supports_finalization_registry()
     }
 

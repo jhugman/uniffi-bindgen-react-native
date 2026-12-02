@@ -35,8 +35,8 @@ pub(crate) struct TsConfig {
     /// thread.
     #[serde(default)]
     pub(crate) force_async: ForceAsync,
-    /// Generate call bodies that `await` the player. For a player behind a
-    /// message port. Implies `forceAsync = true`.
+    /// Generate call bodies that `await` the player, for a player that answers
+    /// with promises. Implies `forceAsync = true`.
     #[serde(default)]
     pub(crate) async_delivery: bool,
 }
@@ -68,8 +68,8 @@ impl TsConfig {
     }
 
     /// Fold the command line into the config: `--async` sets `asyncDelivery`,
-    /// and `asyncDelivery` needs a flavor that awaits its player at load, and
-    /// forces every surface async.
+    /// and `asyncDelivery` needs a flavor that can defer initialization to
+    /// `uniffiInitAsync`, and forces every surface async.
     pub(crate) fn apply_switches(&mut self, switches: &SwitchArgs) -> anyhow::Result<()> {
         if switches.async_delivery {
             self.async_delivery = true;
@@ -78,8 +78,14 @@ impl TsConfig {
             return Ok(());
         }
         if !switches.flavor.supports_async_delivery() {
+            // Without the `wasm` feature there is no wasm2 to offer.
+            let supported = if cfg!(feature = "wasm") {
+                "jsi2 and wasm2"
+            } else {
+                "jsi2"
+            };
             anyhow::bail!(
-                "asyncDelivery needs a flavor that awaits a player at load; `{}` does not",
+                "asyncDelivery is supported on {supported}, not `{}`",
                 switches.flavor.as_str()
             );
         }
@@ -247,7 +253,8 @@ mod config_tests {
             .apply_switches(&switches(AbiFlavor::Jsi, false))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("jsi"), "{err}");
+        // With its backticks: a bare `jsi` also matches the text's `jsi2`.
+        assert!(err.contains("`jsi`"), "{err}");
     }
 
     #[test]
@@ -258,18 +265,26 @@ mod config_tests {
             .apply_switches(&switches(AbiFlavor::Napi, false))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("napi"), "{err}");
+        assert!(err.contains("`napi`"), "{err}");
+        assert!(err.contains("supported on jsi2"), "{err}");
     }
 
     #[test]
-    fn async_delivery_rejects_jsi2_despite_its_player() {
-        // Jsi2 initializes at module load, and has no TextEncoder to await around.
+    fn async_delivery_accepts_jsi2_and_forces_everything_async() {
         let mut cfg: TsConfig = toml::from_str("asyncDelivery = true").unwrap();
-        let err = cfg
-            .apply_switches(&switches(AbiFlavor::Jsi2, false))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("jsi2"), "{err}");
+        cfg.apply_switches(&switches(AbiFlavor::Jsi2, false))
+            .unwrap();
+        assert!(cfg.async_delivery);
+        assert!(cfg.force_async.is_forced("Anything"));
+    }
+
+    #[test]
+    fn cli_async_turns_delivery_on_for_jsi2() {
+        let mut cfg: TsConfig = toml::from_str("").unwrap();
+        cfg.apply_switches(&switches(AbiFlavor::Jsi2, true))
+            .unwrap();
+        assert!(cfg.async_delivery);
+        assert!(cfg.force_async.is_forced("Anything"));
     }
 
     #[test]
@@ -279,7 +294,20 @@ mod config_tests {
             .apply_switches(&switches(AbiFlavor::Napi, true))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("napi"), "{err}");
+        assert!(err.contains("`napi`"), "{err}");
+        assert!(err.contains("supported on jsi2"), "{err}");
+    }
+
+    #[test]
+    fn only_jsi2_and_wasm2_deliver_asynchronously() {
+        assert!(AbiFlavor::Jsi2.supports_async_delivery());
+        assert!(!AbiFlavor::Jsi.supports_async_delivery());
+        assert!(!AbiFlavor::Napi.supports_async_delivery());
+        #[cfg(feature = "wasm")]
+        {
+            assert!(AbiFlavor::Wasm2.supports_async_delivery());
+            assert!(!AbiFlavor::Wasm.supports_async_delivery());
+        }
     }
 
     #[test]
