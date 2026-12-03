@@ -5,6 +5,10 @@
  */
 // test_lib's futures, driven through future exports the table names itself: the path
 // bindings take when they run the poll loop in JS.
+//
+// A future woken from another thread stays here although the conformance suite's rung 10
+// covers the same wake through async entries: the continuation crosses the same trampoline
+// either way, but this file pins the raw exports, which the suite never registers by hand.
 import { test } from "node:test";
 import assert from "node:assert";
 import lib from "../lib.js";

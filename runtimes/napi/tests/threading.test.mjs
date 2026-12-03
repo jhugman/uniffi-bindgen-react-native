@@ -3,6 +3,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
+// napi's threading, below what generated code reaches. The first two tests are
+// the bare callback path, which generated code never emits, called from another
+// thread. The next two are napi internals: a second JS thread, and one
+// environment's teardown. The last two are the poll loop's `WAKE_LOCK` tests,
+// which move to runtimes/core with the loop.
+//
+// A generated sync callback method called from another thread is the
+// conformance suite's rung 11, in fixtures/conformance-sync; a future woken
+// from another thread, and an async callback awaited from one, are rung 10, in
+// fixtures/conformance.
 import { test } from "node:test";
 import { spawn } from "node:child_process";
 import { join } from "node:path";

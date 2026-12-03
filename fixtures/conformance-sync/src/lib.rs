@@ -4,10 +4,11 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
 
-//! The player conformance suite's rungs that need sync callback methods. The
-//! `--async` bindgen, which the channel flavours use, rejects a sync callback
-//! method, so these rungs cannot share `fixtures/conformance` with the rungs
-//! every flavour runs; only the sync players build this crate.
+//! The player conformance suite's rungs that need sync callback methods:
+//! rung 6's calls, rung 7's re-entry, and rung 11's calls from another
+//! thread. The `--async` bindgen, which the channel flavours use, rejects a
+//! sync callback method, so these rungs cannot share `fixtures/conformance`
+//! with the rungs every flavour runs; only the sync players build this crate.
 //!
 //! The uniffi namespace is the main crate's, because the harness's host
 //! modules import `./conformance-ffi` by that name. The symbol prefix comes
@@ -21,3 +22,4 @@ uniffi::setup_scaffolding!("conformance");
 mod harness;
 mod r06;
 mod r07;
+mod r11;

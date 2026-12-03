@@ -4,7 +4,10 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
 
-//! A counting global allocator, for the conformance runner's leak checks.
+//! What both conformance crates link: a counting global allocator, and
+//! `Jobs`, the table of threads a case starts.
+//!
+//! The allocator is for the conformance runner's leak checks.
 //! RSS and heap sampling are too noisy to see one leaked buffer, so a
 //! leak-checked case compares exact live counts across a second run of
 //! itself.
@@ -17,6 +20,10 @@
 //!
 //! The count is signed and never clamped: a negative count means something
 //! freed memory it did not allocate here, and hiding that would hide a bug.
+mod jobs;
+
+pub use jobs::{live_threads, Jobs};
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI32, Ordering};
 

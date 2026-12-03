@@ -31,18 +31,3 @@ pub fn divide(a: f64, b: f64) -> Result<f64, ArithmeticError> {
         Ok(a / b)
     }
 }
-
-#[uniffi::export(callback_interface)]
-pub trait Calculator: Send + Sync {
-    fn add(&self, a: u32, b: u32) -> u32;
-}
-
-#[uniffi::export]
-pub async fn use_calculator_from_thread(calc: Box<dyn Calculator>, a: u32, b: u32) -> u32 {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let result = calc.add(a, b);
-        let _ = tx.send(result);
-    });
-    rx.await.unwrap()
-}

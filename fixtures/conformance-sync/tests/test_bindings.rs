@@ -12,4 +12,5 @@
 ubrn_macros::build_conformance_testcases! {
     "tests/bindings/r06_callbacks.ts" => [Napi, Wasm2, Jsi2],
     "tests/bindings/r07_reentry.ts" => [Napi, Wasm2, Jsi2],
+    "tests/bindings/r11_threads.ts" => [Napi, Wasm2, Jsi2],
 }

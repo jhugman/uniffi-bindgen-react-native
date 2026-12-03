@@ -4,11 +4,14 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
 import type { RegisteredPlayer } from "../src/player";
-import { asyncTest } from "../testing/asserts";
+import { type Asserts, asyncTest } from "../testing/asserts";
 import {
   AsyncMethods,
   type FutureResult,
+  type ThreadJob,
   futureOk,
+  holdParked,
+  spinUntilFinished,
 } from "../testing/conformance-support";
 import {
   type Case,
@@ -584,6 +587,106 @@ asyncTest("a close that throws or rejects is a problem", async (t) => {
   }
   t.end();
 });
+
+const JOB: ThreadJob = {
+  finished: PREFIX + "harness_finished",
+  join: PREFIX + "harness_join",
+};
+
+// A thread job's fake. `finished` answers from `answers`, then repeats the
+// last.
+function jobPlayer(answers: number[]): {
+  player: RegisteredPlayer;
+  finishedCalls: () => number;
+} {
+  let calls = 0;
+  const fakes = {
+    [JOB.finished]: (job: number, status: { code: number }) => {
+      status.code = job === 42 ? 0 : 1;
+      return answers[Math.min(calls++, answers.length - 1)];
+    },
+  };
+  return {
+    player: fakePlayer({ allocations: 0, trampolines: 0 }, fakes),
+    finishedCalls: () => calls,
+  };
+}
+
+async function runJobCase(
+  player: RegisteredPlayer,
+  run: Case["run"],
+): Promise<CaseResult> {
+  const report = await runCases(
+    1,
+    fakeHost(player),
+    [
+      aCase("r01.job", async (c) => {
+        await c.call(PREFIX + "r01_ok");
+        await run(c);
+      }),
+    ],
+    {},
+    OPTIONS,
+  );
+  return resultOf(report, "r01.job");
+}
+
+function detailHas(t: Asserts, result: CaseResult, text: string) {
+  t.assertEqual(result.outcome, "fail");
+  t.assertTrue(
+    (result.detail ?? "").indexOf(text) >= 0,
+    `detail: ${result.detail}`,
+  );
+}
+
+asyncTest("spinUntilFinished gives up after ms without yielding", async (t) => {
+  const done = jobPlayer([0, 0, 1]);
+  const passed = await runJobCase(done.player, async (c) => {
+    spinUntilFinished(c, JOB, 42, "the job", 2000);
+  });
+  t.assertEqual(passed.outcome, "pass");
+  t.assertEqual(done.finishedCalls(), 3);
+
+  const { player, finishedCalls } = jobPlayer([0]);
+  const result = await runJobCase(player, async (c) => {
+    spinUntilFinished(c, JOB, 42, "the job", 20);
+  });
+  detailHas(t, result, "the thread did not finish without the JS thread");
+  t.assertTrue(finishedCalls() > 1, `calls: ${finishedCalls()}`);
+  t.end();
+});
+
+asyncTest(
+  "holdParked fails if the thread finishes while it holds",
+  async (t) => {
+    const { player } = jobPlayer([0, 1]);
+    const result = await runJobCase(player, async (c) => {
+      holdParked(c, JOB, 42, () => 0, "the job", 20);
+    });
+    detailHas(t, result, "the thread ran without the JS thread");
+    t.end();
+  },
+);
+
+asyncTest(
+  "holdParked fails if what it observes changes while it holds",
+  async (t) => {
+    const still = jobPlayer([0]);
+    const held = await runJobCase(still.player, async (c) => {
+      holdParked(c, JOB, 42, () => 0, "the job", 20);
+    });
+    t.assertEqual(held.outcome, "pass");
+    t.assertTrue(still.finishedCalls() > 1, "it held");
+
+    let reads = 0;
+    const { player } = jobPlayer([0]);
+    const result = await runJobCase(player, async (c) => {
+      holdParked(c, JOB, 42, () => (reads++ === 0 ? 0 : 1), "the job", 20);
+    });
+    detailHas(t, result, "the thread ran without the JS thread");
+    t.end();
+  },
+);
 
 type Completed = { data: unknown; result: FutureResult };
 

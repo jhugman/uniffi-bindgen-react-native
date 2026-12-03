@@ -4,20 +4,19 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
 // napi against the simple fixture's real uniffi exports, with hand-written
-// definitions: a struct passed by value, and a sync trait method Rust calls from
-// another thread inside an async call.
+// definitions: registering a struct passed by value, which no generated
+// definition does.
 //
-// A sync trait method called on the JS thread is the conformance suite's rung 6,
-// in fixtures/conformance-sync. The cross-thread test stays here until rung 11
-// covers it. What an async entry resolves with, and an async trait method Rust
-// awaits, are rung 8, in fixtures/conformance; driving the rust_future_* family
-// by hand, as older bindings did, is rust_future_poll.test.mjs's, against
-// test_lib.
+// A sync trait method is the conformance suite's rung 6 on the JS thread and
+// rung 11 from another thread, in fixtures/conformance-sync; a future woken
+// from another thread is rung 10. What an async entry resolves with, and an
+// async trait method Rust awaits, are rung 8, in fixtures/conformance; driving
+// the rust_future_* family by hand, as older bindings did, is
+// rust_future_poll.test.mjs's, against test_lib.
 import { test } from "node:test";
 import assert from "node:assert";
 import lib from "../lib.js";
 const { UniffiNativeModule, FfiType } = lib;
-import { continuationCallback, uniffiRustCallAsync } from "./helpers/async.mjs";
 import { libPath } from "./helpers/lib-path.mjs";
 
 const LIB_PATH = libPath("uniffi_fixture_simple");
@@ -29,133 +28,6 @@ const SYMBOLS = {
   rustbuffer_free: `ffi_${CRATE}_rustbuffer_free`,
   rustbuffer_from_bytes: `ffi_${CRATE}_rustbuffer_from_bytes`,
 };
-
-function openAndRegister(
-  extraFunctions = {},
-  extraCallbacks = {},
-  extraStructs = {},
-) {
-  const mod = UniffiNativeModule.open(LIB_PATH);
-  return mod.register({
-    symbols: SYMBOLS,
-    structs: extraStructs,
-    callbacks: extraCallbacks,
-    functions: extraFunctions,
-  });
-}
-
-// Calculator VTable registration definitions.
-//
-// The UniFFI 0.31 VTable struct for Calculator has this C layout:
-//   { uniffi_free, uniffi_clone, add }
-// Each method callback uses the "out-return" convention: the return value is
-// written through an out-pointer argument, and the C function itself returns void.
-const CALCULATOR_CALLBACKS = {
-  callback_calculator_free: {
-    args: [FfiType.UInt64],
-    ret: FfiType.Void,
-    hasRustCallStatus: false,
-  },
-  callback_calculator_clone: {
-    args: [FfiType.UInt64],
-    ret: FfiType.UInt64,
-    hasRustCallStatus: false,
-  },
-  callback_calculator_add: {
-    args: [FfiType.UInt64, FfiType.UInt32, FfiType.UInt32],
-    ret: FfiType.UInt32,
-    hasRustCallStatus: true,
-    outReturn: true,
-  },
-};
-
-const CALCULATOR_STRUCT = {
-  VTable_Calculator: [
-    { name: "uniffi_free", type: FfiType.Callback("callback_calculator_free") },
-    {
-      name: "uniffi_clone",
-      type: FfiType.Callback("callback_calculator_clone"),
-    },
-    { name: "add", type: FfiType.Callback("callback_calculator_add") },
-  ],
-};
-
-const CALCULATOR_VTABLE_JS = {
-  uniffi_free: (handle) => {},
-  uniffi_clone: (handle) => handle,
-  add: (handle, a, b) => {
-    return { code: 0, pointee: a + b };
-  },
-};
-
-test("fixture: Calculator.add from background thread (async + cross-thread VTable)", async () => {
-  const nm = openAndRegister(
-    {
-      [`uniffi_${CRATE}_fn_init_callback_vtable_calculator`]: {
-        args: [FfiType.Reference(FfiType.Struct("VTable_Calculator"))],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      [`uniffi_${CRATE}_fn_func_use_calculator_from_thread`]: {
-        args: [FfiType.UInt64, FfiType.UInt32, FfiType.UInt32],
-        ret: FfiType.Handle,
-        hasRustCallStatus: true,
-      },
-      [`ffi_${CRATE}_rust_future_poll_u32`]: {
-        args: [
-          FfiType.Handle,
-          FfiType.Callback("rust_future_continuation"),
-          FfiType.UInt64,
-        ],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      [`ffi_${CRATE}_rust_future_complete_u32`]: {
-        args: [FfiType.Handle],
-        ret: FfiType.UInt32,
-        hasRustCallStatus: true,
-      },
-      [`ffi_${CRATE}_rust_future_free_u32`]: {
-        args: [FfiType.Handle],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-    },
-    {
-      ...CALCULATOR_CALLBACKS,
-      rust_future_continuation: {
-        args: [FfiType.UInt64, FfiType.Int8],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-    },
-    CALCULATOR_STRUCT,
-  );
-
-  // Register the Calculator VTable so Rust can call back into JS
-  nm[`uniffi_${CRATE}_fn_init_callback_vtable_calculator`](
-    CALCULATOR_VTABLE_JS,
-  );
-
-  // Call use_calculator_from_thread(calc_handle, 3, 4) — async, spawns a blocking
-  // thread that invokes calc.add() via the VTable, dispatched back to JS via TSF.
-  const result = await uniffiRustCallAsync(nm, {
-    rustFutureFunc: () => {
-      const status = { code: 0 };
-      return nm[`uniffi_${CRATE}_fn_func_use_calculator_from_thread`](
-        1n,
-        3,
-        4,
-        status,
-      );
-    },
-    pollFunc: `ffi_${CRATE}_rust_future_poll_u32`,
-    completeFunc: `ffi_${CRATE}_rust_future_complete_u32`,
-    freeFunc: `ffi_${CRATE}_rust_future_free_u32`,
-  });
-
-  assert.strictEqual(result, 7);
-});
 
 test("fixture: register with struct-by-value does not crash", () => {
   const mod = UniffiNativeModule.open(LIB_PATH);

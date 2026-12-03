@@ -17,6 +17,7 @@ import {
   liftAndFree,
   same,
   sameList,
+  THREAD_TRIES,
   utf8,
   waitUntil,
 } from "@/conformance-support";
@@ -60,6 +61,17 @@ export function initVtableFn(trait: string): string {
 }
 
 export const LEAK_COUNTER = fn("harness_live_allocations");
+
+/** uniffi's `Vec<u32>`: a big-endian i32 count, then each value big-endian. */
+export function serializeU32s(list: number[]): Uint8Array {
+  const out = new Uint8Array(4 + 4 * list.length);
+  const view = new DataView(out.buffer);
+  view.setInt32(0, list.length, false);
+  for (let i = 0; i < list.length; i++) {
+    view.setUint32(4 + 4 * i, list[i], false);
+  }
+  return out;
+}
 
 /**
  * Lifts an `R03Error`: a big-endian i32 variant, 1-based, then a u32 for
@@ -111,22 +123,30 @@ export async function gateOpen(t: CaseContext, gate: number): Promise<boolean> {
   return (await t.call<number>(fn("harness_gate_open"), gate)) === 1;
 }
 
+/** The jobs the crate spawned and has not yet joined. */
+export function liveThreads(t: CaseContext): Promise<number> {
+  return t.call<number>(fn("harness_live_threads"));
+}
+
 /**
- * Records the live-futures and live-gates counts. `end()` asserts both are
- * back. `start` is the live-futures count, which a case that waits for its
- * futures to park adds to. It lives here, not in rung 8's script, because
- * that script's module scope runs rung 8, so rung 9 can't import from it.
+ * Records the live-futures, live-gates and live-threads counts. `end()`
+ * asserts all three are back. `start` is the live-futures count, which a case
+ * that waits for its futures to park adds to. It lives here, not in rung 8's
+ * script, because that script's module scope runs rung 8, so rung 9 can't
+ * import from it.
  */
 export async function begin(
   t: CaseContext,
 ): Promise<{ start: number; end: () => Promise<void> }> {
   const start = await liveFutures(t);
   const gates = await liveGates(t);
+  const threads = await liveThreads(t);
   return {
     start,
     async end() {
       same(t, await liveFutures(t), start, "live futures at the end");
       same(t, await liveGates(t), gates, "live gates at the end");
+      same(t, await liveThreads(t), threads, "live threads at the end");
     },
   };
 }
@@ -183,9 +203,12 @@ export class AsyncTrait {
   private readonly freesThrown: unknown[] = [];
   private readonly clones: bigint[] = [];
 
+  // With `postedFrees`, the frees come from another thread, posted, so `end()`
+  // waits for them.
   constructor(
     private readonly initFn: string,
     methods: (futures: AsyncMethods) => Record<string, unknown>,
+    private readonly postedFrees = false,
   ) {
     this.vtable = {
       ...methods(this.futures),
@@ -225,6 +248,14 @@ export class AsyncTrait {
     return {
       start,
       end: async () => {
+        if (this.postedFrees) {
+          await waitUntil(
+            () =>
+              this.futures.live() === live && this.objects.size() === objects,
+            "frees from the thread",
+            THREAD_TRIES,
+          );
+        }
         await end();
         same(t, this.objects.size(), objects, "callback objects still held");
         same(t, this.futures.live(), live, "foreign futures not freed");
