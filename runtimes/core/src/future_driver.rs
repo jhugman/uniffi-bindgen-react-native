@@ -92,7 +92,7 @@ const POLL_MAYBE_READY: i8 = 1;
 
 /// Big enough for any return `return_size` gives a `complete` export: the
 /// largest is a `RustBufferC`, wider than any scalar.
-const MAX_RETURN: usize = size_of::<RustBufferC>();
+pub(crate) const MAX_RETURN: usize = size_of::<RustBufferC>();
 
 /// Where `finish` keeps the `complete` export's return. Aligned so a bridge
 /// that reads `ret` as a `RustBuffer` or a `u64` in place reads an aligned

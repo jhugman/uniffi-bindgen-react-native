@@ -5,6 +5,7 @@
  */
 //! UniFFI's fixed future ABI: the shapes of poll, cancel, complete and free
 //! do not depend on the engine, so every player adds them the same way.
+use crate::future_driver::MAX_RETURN;
 use crate::spec::{CallbackDef, FunctionDef, ModuleSpec};
 use crate::{Error, FfiTypeDesc, Result};
 
@@ -60,6 +61,14 @@ pub(crate) fn add_async_entries(spec: &mut ModuleSpec) -> Result<()> {
         if !spec.functions.contains_key(start) {
             return Err(Error::Other(format!(
                 "async function `{start}` is not in the function table"
+            )));
+        }
+        // Refused here, where the error names the function. Found at the
+        // call's completion it could only abandon the call.
+        if !crate::call::return_size(&e.ret).is_ok_and(|n| n <= MAX_RETURN) {
+            return Err(Error::UnsupportedType(format!(
+                "{:?} as the return of async function `{start}`",
+                e.ret
             )));
         }
         add_function(
@@ -219,6 +228,15 @@ mod tests {
         let err = add(&mut s, &[("s", &entry("k", UInt32))]).unwrap_err();
         assert!(err.to_string().contains("`k`"));
         add(&mut s, &[("s", &entry("k", Int8))]).unwrap();
+    }
+
+    #[test]
+    fn a_ret_that_complete_cannot_hand_back_is_an_error() {
+        for ret in [ForeignBytes, Struct("S".into())] {
+            let mut s = spec();
+            let err = add(&mut s, &[("start_it", &entry("k", ret))]).unwrap_err();
+            assert!(err.to_string().contains("start_it"), "{err}");
+        }
     }
 
     #[test]
