@@ -17,6 +17,7 @@ export * from "./ffi-definitions.ts";
 export * from "./ffi-types.ts";
 export * from "./handle-map.ts";
 export * from "./objects.ts";
+export * from "./player.ts";
 export * from "./records.ts";
 export * from "./result.ts";
 export * from "./rust-call.ts";
