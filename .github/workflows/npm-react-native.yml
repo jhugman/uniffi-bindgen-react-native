@@ -9,6 +9,7 @@ on:
     paths:
       - "runtimes/jsi/**"
       - ".github/workflows/npm-react-native.yml"
+      - ".github/workflows/jsi-build.yml"
   workflow_dispatch:
     inputs:
       dry-run:
@@ -20,57 +21,15 @@ permissions:
   contents: read
   id-token: write
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-ios
-            runner: macos-15
-          - target: aarch64-apple-ios-sim
-            runner: macos-15
-          - target: x86_64-apple-ios
-            runner: macos-15
-          - target: aarch64-linux-android
-            runner: ubuntu-latest
-          - target: x86_64-linux-android
-            runner: ubuntu-latest
-    name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v6
-      # The toolchain is pinned by rust-toolchain.toml; this adds the target to it.
-      - name: Add Rust target
-        run: rustup target add ${{ matrix.target }}
-      - name: Install NDK and cargo-ndk
-        if: contains(matrix.target, 'android')
-        uses: nttld/setup-ndk@v1
-        id: ndk
-        with:
-          ndk-version: r27c
-      - name: Install cargo-ndk
-        if: contains(matrix.target, 'android')
-        run: cargo install cargo-ndk
-      - name: Build the Rust half
-        env:
-          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-        run: runtimes/jsi/scripts/build-prebuilt.sh ${{ matrix.target }}
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: prebuilt-${{ matrix.target }}
-          path: runtimes/jsi/artifacts/${{ matrix.target }}/libuniffi_runtime_jsi.*
-          if-no-files-found: error
+    uses: ./.github/workflows/jsi-build.yml
 
   publish:
     name: Publish
     needs: build
-    # xcodebuild -create-xcframework needs macOS.
-    runs-on: macos-15
+    # The build already ran the macOS-only checks on prebuilt/.
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: runtimes/jsi
@@ -80,20 +39,13 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - name: Clear stale local build state
-        run: rm -rf artifacts prebuilt
-      - name: Download all slices
+      - name: Download prebuilt/
         uses: actions/download-artifact@v8
         with:
-          path: runtimes/jsi/artifacts
-          pattern: prebuilt-*
-      - name: Rename artifact dirs to cargo targets
-        run: |
-          cd artifacts
-          for d in prebuilt-*/; do mv "$d" "${d#prebuilt-}"; done
-          ls -R .
-      - name: Assemble prebuilt/
-        run: scripts/assemble-prebuilt.sh
+          name: jsi-prebuilt
+          path: runtimes/jsi
+      - name: Unpack prebuilt/
+        run: tar -xzf jsi-prebuilt.tgz && rm jsi-prebuilt.tgz
       - name: Install and build TypeScript
         run: npm ci --ignore-scripts && npm run build
       - name: Pack test

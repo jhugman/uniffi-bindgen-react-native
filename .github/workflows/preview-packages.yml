@@ -3,7 +3,9 @@ name: Preview packages
 # Publishes the TypeScript packages from the chosen branch to pkg.pr.new, so a
 # consumer can pin them by commit before they reach npm. Manual only: run it
 # from the Actions tab, picking the branch. Set napi-targets to preview
-# @ubjs/node too: it builds the native module for those targets first.
+# @ubjs/node too: it builds the native module for those targets first. Tick
+# react-native to preview @ubjs/react-native, whose prebuilts take every
+# Android ABI and iOS slice.
 on:
   workflow_dispatch:
     inputs:
@@ -11,6 +13,10 @@ on:
         description: "@ubjs/node targets: none, all, or a comma-separated list such as aarch64-apple-darwin,x86_64-unknown-linux-gnu"
         type: string
         default: none
+      react-native:
+        description: "Preview @ubjs/react-native too"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,10 +28,15 @@ jobs:
     with:
       targets: ${{ inputs.napi-targets }}
 
+  jsi:
+    if: inputs.react-native
+    uses: ./.github/workflows/jsi-build.yml
+
   publish:
-    needs: napi
-    # With or without @ubjs/node, but not when its build failed.
-    if: ${{ !cancelled() && needs.napi.result != 'failure' }}
+    needs: [napi, jsi]
+    # With or without @ubjs/node and @ubjs/react-native, but not when either
+    # build failed.
+    if: ${{ !cancelled() && needs.napi.result != 'failure' && needs.jsi.result != 'failure' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -80,6 +91,21 @@ jobs:
           npm run build:ts
           npm run assemble-root
 
+      - name: Download @ubjs/react-native prebuilts
+        if: inputs.react-native
+        uses: actions/download-artifact@v8
+        with:
+          name: jsi-prebuilt
+          path: runtimes/jsi
+
+      - name: Assemble @ubjs/react-native
+        if: inputs.react-native
+        run: |
+          cd runtimes/jsi
+          tar -xzf jsi-prebuilt.tgz && rm jsi-prebuilt.tgz
+          npm ci --ignore-scripts && npm run build
+          npm run test:prebuilt
+
       # pkg-pr-new skips a path that doesn't exist, so a branch without
       # `channels/worker` or `channels/electron` publishes the rest. Packages
       # published together point at each other's preview URLs.
@@ -88,7 +114,9 @@ jobs:
         run: |
           napi=()
           [ -d runtimes/napi/npm/root ] && napi=(./runtimes/napi/npm/*/)
-          yarn pkg-pr-new publish ./typescript ./runtimes/wasm ./channels/worker ./channels/electron "${napi[@]}"
+          jsi=()
+          [ -d runtimes/jsi/prebuilt ] && jsi=(./runtimes/jsi)
+          yarn pkg-pr-new publish ./typescript ./runtimes/wasm ./channels/worker ./channels/electron "${napi[@]}" "${jsi[@]}"
 
       # Yarn 2+ only treats a URL as a tarball when it ends in `.tgz`, and the
       # URLs pkg.pr.new writes into the packages' own dependencies do not.
@@ -117,5 +145,9 @@ jobs:
             if [[ " $PACKAGES " == *" @ubjs/electron@"* && " $PACKAGES " != *" @ubjs/node@"* ]]; then
               echo
               echo "This \`@ubjs/electron\` takes \`@ubjs/node\` from npm, which may lack this branch's changes; set \`napi-targets\` to preview it too."
+            fi
+            if [[ " $PACKAGES " == *" @ubjs/react-native@"* ]]; then
+              echo
+              echo "Autolinking reads only the app's own \`package.json\`, so put \`@ubjs/react-native\`'s URL in the app's \`dependencies\` as well, then run \`pod install\` and a Gradle sync."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
