@@ -277,6 +277,8 @@ extern "C" fn run_task(task_data: *mut c_void) {
     // host, and the host runs each task once, so this takes back exactly the
     // strong count that was given.
     let state = unsafe { Arc::from_raw(task_data as *const CallState) };
+    // A no-op off the player thread, so napi's host pays a thread-local read.
+    crate::player_thread::label_current_task(&state.start_fn);
     if state.settled.load(Ordering::Acquire) {
         return;
     }
@@ -496,6 +498,7 @@ extern "C" fn run_cancel_task(task_data: *mut c_void) {
     // SAFETY: `task_data` is the `Arc::into_raw` that `cancel_future_in_task`
     // handed the host, and the host runs each task once.
     let state = unsafe { Arc::from_raw(task_data as *const CallState) };
+    crate::player_thread::label_current_task(&state.start_fn);
     // The call's finish, which frees the future, may have run since the
     // cancel was posted, and a cancel on a freed UniFFI future is a
     // use-after-free. This check is the only guard, and it holds because a
@@ -1260,7 +1263,34 @@ mod tests {
     }
 
     #[test]
-    fn cancels_on_the_player_complete_as_cancelled_on_the_player_thread() {
+    fn a_future_task_on_the_player_thread_names_itself_by_its_start_fn() {
+        type Tx = std::sync::mpsc::Sender<Option<String>>;
+        /// Runs inside `run_task`, so the task's label is still set.
+        extern "C" fn send_label(
+            _: *mut c_void,
+            _: u8,
+            _: *const RustCallStatusC,
+            _: *const u8,
+            _: usize,
+            host_data: *const c_void,
+        ) {
+            // SAFETY: `host_data` is the leaked `Tx` below.
+            let tx = unsafe { &*(host_data as *const Tx) };
+            let _ = tx.send(crate::player_thread::running_label());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx: &'static Tx = Box::leak(Box::new(tx));
+        let host = crate::player_thread_host(send_label, tx as *const Tx as *const c_void);
+        let (m, f) = (test_lib_module(), "uniffi_test_fn_future_u32");
+        let handle = start(&m, f, &[7]);
+        m.drive_future_in_task(f, handle, host, std::ptr::null_mut())
+            .expect("drive");
+        let label = rx.recv_timeout(WAIT).expect("on_complete runs");
+        assert_eq!(label.as_deref(), Some(f));
+    }
+
+    #[test]
+    fn cancels_on_the_player_thread_complete_as_cancelled_there() {
         for round in 0..20 {
             let m = test_lib_module();
             let r = Recorder::new();

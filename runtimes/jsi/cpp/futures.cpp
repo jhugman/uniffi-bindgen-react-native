@@ -275,6 +275,8 @@ struct PostedCall {
 extern "C" void runPostedCall(void *data) {
   std::unique_ptr<PostedCall> task(static_cast<PostedCall *>(data));
   try {
+    // The watchdog copies the name, so the task may free it before it returns.
+    ubrn_jsi_player_thread_label_task(task->name.c_str());
     ubrn_cb::RustCallStatus status{};
     alignas(8) uint8_t ret[sizeof(UbrnRustBuffer)] = {};
     int rc =
@@ -393,6 +395,8 @@ struct PostedStart {
 extern "C" void runPostedStart(void *data) {
   std::unique_ptr<PostedStart> task(static_cast<PostedStart *>(data));
   try {
+    // As in runPostedCall: the watchdog copies the name.
+    ubrn_jsi_player_thread_label_task(task->name.c_str());
     uint8_t handle[sizeof(uint64_t)] = {};
     std::string failure;
     int rc = ubrn_jsi_call(task->module, task->name.c_str(),
@@ -443,6 +447,8 @@ struct PostedCancel {
 extern "C" void runPostedCancel(void *data) {
   std::unique_ptr<PostedCancel> task(static_cast<PostedCancel *>(data));
   try {
+    // This task only hands the cancel to core, whose own task names the call.
+    ubrn_jsi_player_thread_label_task("a posted cancel");
     uint64_t id = task->id->load();
     if (id != 0) {
       ubrn_jsi_future_cancel(task->module, id);

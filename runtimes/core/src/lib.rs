@@ -19,6 +19,7 @@ mod library;
 mod lifecycle;
 mod module;
 mod player_thread;
+mod watchdog;
 
 pub mod ffi_c_types;
 pub mod slot;
@@ -41,5 +42,9 @@ pub use library::LibraryHandle;
 pub use module::{
     slot_size_align_for_name, AbortCallbacksFn, Module, StructFieldLayout, StructLayout,
 };
-pub use player_thread::{player_thread_host, player_thread_schedule, PLAYER_THREAD_NAME};
+pub use player_thread::{
+    label_current_task, player_thread_host, player_thread_schedule, watchdog_for_testing,
+    PLAYER_THREAD_NAME,
+};
 pub use spec::{CallbackDef, FunctionDef, ModuleSpec, RustBufferSymbols, StructDef, StructField};
+pub use watchdog::{platform_sink as watchdog_platform_sink, WatchdogSink, WATCHDOG_THREAD_NAME};

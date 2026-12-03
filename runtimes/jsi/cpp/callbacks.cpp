@@ -318,6 +318,8 @@ extern "C" void runPostedFnPointerCall(void *data) {
   std::unique_ptr<PostedFnPointerCall> task(
       static_cast<PostedFnPointerCall *>(data));
   try {
+    // The callback type's name, for the watchdog; this is no export.
+    ubrn_jsi_player_thread_label_task(task->name.c_str());
     ubrn_jsi_call_callback_ptr(task->module, task->name.c_str(), task->fnPtr,
                                task->blob.data(), task->sizes.data(),
                                task->sizes.size());

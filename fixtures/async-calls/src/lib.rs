@@ -249,9 +249,9 @@ pub async fn use_shared_resource(options: SharedResourceOptions) -> Result<(), A
     acquire_with_timeout(options).await
 }
 
-// Sync exports for pinning where and in what order a player runs calls. None
-// of them runs on wasm32 with a blocking body: `block_ms` and
-// `set_step_slowly` are never called there.
+// Sync exports, and one async, for pinning where and in what order a player
+// runs calls. None of them runs on wasm32 with a blocking body: `block_ms`,
+// `block_body_ms` and `set_step_slowly` are never called there.
 
 static STEP: AtomicU32 = AtomicU32::new(0);
 // Apart from STEP, so a test can tell whether one particular call reached the
@@ -308,6 +308,12 @@ pub fn fail_sync(do_fail: bool) -> Result<u32, MyError> {
 /// Holds whichever thread runs it, so calls posted after it queue up.
 #[uniffi::export]
 pub fn block_ms(ms: u32) {
+    std::thread::sleep(Duration::from_millis(ms.into()));
+}
+
+/// Holds the thread that polls it: an async call whose body blocks.
+#[uniffi::export]
+pub async fn block_body_ms(ms: u32) {
     std::thread::sleep(Duration::from_millis(ms.into()));
 }
 
