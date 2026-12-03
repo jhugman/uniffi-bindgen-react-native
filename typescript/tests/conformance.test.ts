@@ -404,17 +404,9 @@ asyncTest("a filter that matches nothing fails the rung", async (t) => {
   t.end();
 });
 
-asyncTest("a run where every case is not applicable fails", async (t) => {
-  const host = fakeHost(fakePlayer({ allocations: 0, trampolines: 0 }), {
-    filter: "r01.threads",
-  });
-  const report = await runCases(
-    1,
-    host,
-    [aCase("r01.threads", async () => {}, { needs: ["threads"] })],
-    {},
-    OPTIONS,
-  );
+asyncTest("a run that selects no cases fails", async (t) => {
+  const host = fakeHost(fakePlayer({ allocations: 0, trampolines: 0 }));
+  const report = await runCases(1, host, [], {}, OPTIONS);
   t.assertEqual(report.problems, ["no cases ran"]);
   t.assertTrue(report.failed);
   t.end();

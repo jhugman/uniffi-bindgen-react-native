@@ -475,6 +475,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "conformance-alloc"
+version = "0.22.0"
+
+[[package]]
 name = "console_error_panic_hook"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2082,6 +2086,20 @@ dependencies = [
 name = "uniffi-fixture-conformance"
 version = "0.22.0"
 dependencies = [
+ "conformance-alloc",
+ "thiserror 2.0.19",
+ "ubrn_fixture_testing",
+ "ubrn_macros",
+ "uniffi",
+ "uniffi-runtime-wasm",
+ "uniffi_core",
+]
+
+[[package]]
+name = "uniffi-fixture-conformance-sync"
+version = "0.22.0"
+dependencies = [
+ "conformance-alloc",
  "thiserror 2.0.19",
  "ubrn_fixture_testing",
  "ubrn_macros",

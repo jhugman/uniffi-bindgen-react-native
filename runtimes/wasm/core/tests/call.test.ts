@@ -14,6 +14,7 @@ import {
   type DispatchContext,
   type FunctionDef,
 } from "../src/call.js";
+import { RCS_ERROR_BUF_OFF, writeRustBuffer } from "../src/marshal.js";
 import { Memory } from "../src/memory.js";
 import { Scratch } from "../src/scratch.js";
 
@@ -226,5 +227,167 @@ for (const useJit of [true, false]) {
     );
     assert.strictEqual(ret(FfiType.Int32, -1), -1);
     assert.strictEqual(ret(FfiType.Int64, BigInt(-1)), BigInt(-1));
+  });
+}
+
+for (const useJit of [true, false]) {
+  test(`a Handle return is unsigned (${useJit ? "jit" : "interpreted"})`, () => {
+    const ctx: DispatchContext = {
+      memory: new Memory(new WebAssembly.Memory({ initial: 1 })),
+      scratch: new Scratch(
+        256,
+        1024,
+        () => 0,
+        () => {},
+      ),
+      structs: new Map(),
+      callbackDefs: new Map(),
+      alloc: () => 0,
+      free: () => {},
+      installCallback: () => 0,
+      useJit,
+      specialized: new Map(),
+    };
+    const handle = specializeFunction(ctx, () => BigInt(-1), {
+      args: [],
+      ret: FfiType.Handle,
+      hasRustCallStatus: false,
+    })();
+    assert.strictEqual(handle, BigInt("18446744073709551615"));
+  });
+}
+
+// A sync callback can call back into the export that is waiting on it. Every
+// call to one export shares that export's scratch, so these tests hand the
+// stand-in export the dispatcher it is called through.
+function reentrantContext(useJit: boolean) {
+  const memory = new Memory(new WebAssembly.Memory({ initial: 1 }));
+  const freed: number[] = [];
+  const ctx: DispatchContext = {
+    memory,
+    scratch: new Scratch(
+      256,
+      1024,
+      () => 0,
+      () => {},
+    ),
+    structs: new Map(),
+    callbackDefs: new Map(),
+    alloc: () => 0,
+    free: (ptr) => {
+      freed.push(ptr);
+    },
+    installCallback: () => 0,
+    useJit,
+    specialized: new Map(),
+  };
+  const def: FunctionDef = {
+    args: [FfiType.UInt32],
+    ret: FfiType.UInt32,
+    hasRustCallStatus: true,
+  };
+  // Fails the call as Rust does: status 1, and an errorBuf the dispatcher
+  // must copy out and free.
+  const ERROR_BUF = 4096;
+  const failInto = (statusPtr: number) => {
+    memory.writeBytes(ERROR_BUF, new Uint8Array([0, 0, 0, 1]));
+    memory.writeU8(statusPtr, 1);
+    writeRustBuffer(memory, statusPtr + RCS_ERROR_BUF_OFF, {
+      capacity: BigInt(4),
+      len: BigInt(4),
+      dataPtr: ERROR_BUF,
+    });
+  };
+  return { ctx, def, memory, freed, failInto, ERROR_BUF };
+}
+
+for (const useJit of [true, false]) {
+  const flavour = useJit ? "jit" : "interpreted";
+
+  test(`re-entering an export keeps the outer call's status (${flavour})`, () => {
+    const { ctx, def, freed, failInto, ERROR_BUF } = reentrantContext(useJit);
+    const innerStatus: { code: number; errorBuf?: Uint8Array } = { code: 0 };
+    let dispatch: (...a: any[]) => any = () => undefined;
+    // Depth 0 fails; depth 1 calls depth 0, then succeeds without touching
+    // its status, as a successful uniffi call does.
+    dispatch = specializeFunction(
+      ctx,
+      (depth: number, statusPtr: number) => {
+        if (depth === 0) {
+          failInto(statusPtr);
+          return 0;
+        }
+        dispatch(0, innerStatus);
+        return 42;
+      },
+      def,
+    );
+
+    const status: { code: number; errorBuf?: Uint8Array } = { code: 0xff };
+    assert.strictEqual(dispatch(1, status), 42);
+    assert.strictEqual(status.code, 0, "outer status");
+    assert.strictEqual(innerStatus.code, 1, "inner status");
+    assert.deepStrictEqual(
+      Array.from(innerStatus.errorBuf ?? []),
+      [0, 0, 0, 1],
+      "inner errorBuf",
+    );
+    assert.deepStrictEqual(freed, [ERROR_BUF], "errorBuf freed once");
+  });
+
+  test(`a nested call that throws leaves the next call unnested (${flavour})`, () => {
+    const { ctx, def, memory } = reentrantContext(useJit);
+    let dispatch: (...a: any[]) => any = () => undefined;
+    dispatch = specializeFunction(
+      ctx,
+      (depth: number) => {
+        if (depth === 0) {
+          throw new Error("inner");
+        }
+        if (depth === 1) {
+          try {
+            dispatch(0, { code: 0 });
+          } catch {
+            // The outer call carries on, as a callback that catches would.
+          }
+        }
+        return 42;
+      },
+      def,
+    );
+    assert.strictEqual(dispatch(1, { code: 0 }), 42);
+
+    // The first reservation's status byte is at the arena base. A top-level
+    // call zeroes it and restores nothing; one still counted as nested would
+    // put the 0x7f back.
+    memory.writeU8(256, 0x7f);
+    assert.strictEqual(dispatch(2, { code: 0 }), 42);
+    assert.strictEqual(memory.readU8(256), 0);
+  });
+
+  test(`an inner call that throws still restores the outer call's scratch (${flavour})`, () => {
+    const { ctx, def, freed, failInto } = reentrantContext(useJit);
+    let dispatch: (...a: any[]) => any = () => undefined;
+    dispatch = specializeFunction(
+      ctx,
+      (depth: number, statusPtr: number) => {
+        if (depth === 0) {
+          failInto(statusPtr);
+          throw new Error("inner");
+        }
+        try {
+          dispatch(0, { code: 0 });
+        } catch {
+          // Caught, and the outer call succeeds without touching its status.
+        }
+        return 42;
+      },
+      def,
+    );
+
+    const status: { code: number; errorBuf?: Uint8Array } = { code: 0xff };
+    assert.strictEqual(dispatch(1, status), 42);
+    assert.strictEqual(status.code, 0, "outer status");
+    assert.deepStrictEqual(freed, [], "errorBuf not freed");
   });
 }

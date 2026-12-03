@@ -274,13 +274,13 @@ function planRet(t: FfiTypeDesc): RetPlan {
     case "UInt32":
       return { ...retSlot(t), finish: (_c, _b, r) => r >>> 0 };
     case "UInt64":
+    case "Handle":
       return { ...retSlot(t), finish: (_c, _b, r) => BigInt.asUintN(64, r) };
     case "UInt8":
     case "Int8":
     case "UInt16":
     case "Int16":
     case "Int32":
-    case "Handle":
     case "Int64":
     case "Float32":
     case "Float64":
@@ -344,9 +344,10 @@ function computeAndReserveLayout(
  * via its `prepare` closure, call `exportFn`, check the status inline, and
  * return `retPlan.finish`.
  *
- * Every call shares the one register-time scratch reservation, so an export
- * that re-enters itself synchronously corrupts the outer call. See
- * `Scratch.reserve`.
+ * Every call shares the one register-time scratch reservation. A sync
+ * callback can call back into the export that is waiting on it, so a nested
+ * call saves the region on entry and puts it back however it leaves; the
+ * outer call then reads its own status and sret.
  */
 function buildInterpretedDispatcher(
   ctx: DispatchContext,
@@ -355,14 +356,23 @@ function buildInterpretedDispatcher(
 ): (...jsArgs: any[]) => any {
   const argPlans = def.args.map((t) => planArg(t));
   const retPlan = planRet(def.ret);
-  const { statusOff, sretOff, argOffsets, base } = computeAndReserveLayout(
-    ctx,
-    def,
-    argPlans,
-    retPlan,
-  );
+  const { layoutSize, statusOff, sretOff, argOffsets, base } =
+    computeAndReserveLayout(ctx, def, argPlans, retPlan);
+  let depth = 0;
 
   return function dispatch(...jsArgs: any[]) {
+    const saved =
+      depth > 0 ? ctx.memory.readBytes(base, layoutSize) : undefined;
+    depth++;
+    try {
+      return call(jsArgs);
+    } finally {
+      depth--;
+      if (saved !== undefined) ctx.memory.writeBytes(base, saved);
+    }
+  };
+
+  function call(jsArgs: any[]) {
     // Last JS arg is the status object iff hasRustCallStatus.
     const userArgs = def.hasRustCallStatus ? jsArgs.slice(0, -1) : jsArgs;
     const statusObj = def.hasRustCallStatus ? jsArgs[jsArgs.length - 1] : null;
@@ -401,7 +411,7 @@ function buildInterpretedDispatcher(
       }
     }
     return retPlan.finish(ctx, base + sretOff, scalarRet);
-  };
+  }
 }
 
 /**
@@ -490,6 +500,7 @@ function buildReturnReader(retTag: string, sretBase: number): string {
     case "UInt32":
       return "return scalarRet >>> 0;";
     case "UInt64":
+    case "Handle":
       return "return BigInt.asUintN(64, scalarRet);";
     case "UInt8":
     case "Int8":
@@ -497,7 +508,6 @@ function buildReturnReader(retTag: string, sretBase: number): string {
     case "Int16":
     case "Int32":
     case "Int64":
-    case "Handle":
     case "Float32":
     case "Float64":
       return "return scalarRet;";
@@ -522,8 +532,9 @@ function buildReturnReader(retTag: string, sretBase: number): string {
  * `new Function` constructor args so V8 can monomorphise the closure
  * identically to hand-written source.
  *
- * The body bakes in one register-time scratch base, so it carries the same
- * re-entrancy hazard as `buildInterpretedDispatcher`. See `Scratch.reserve`.
+ * The body bakes in one register-time scratch base, so, as in
+ * `buildInterpretedDispatcher`, a nested call saves the region on entry and
+ * restores it in `finally`: the offsets stay valid for the outer call.
  */
 export function buildJitDispatcher(
   ctx: DispatchContext,
@@ -537,12 +548,8 @@ export function buildJitDispatcher(
   }
   if (!isSimpleRetType(def.ret)) return undefined;
 
-  const { statusOff, sretOff, argOffsets, base } = computeAndReserveLayout(
-    ctx,
-    def,
-    def.args.map(argSlot),
-    retSlot(def.ret),
-  );
+  const { layoutSize, statusOff, sretOff, argOffsets, base } =
+    computeAndReserveLayout(ctx, def, def.args.map(argSlot), retSlot(def.ret));
 
   // String-build the dispatcher body.
   const hasStatus = def.hasRustCallStatus;
@@ -608,12 +615,20 @@ export function buildJitDispatcher(
 
   const body = `
     "use strict";
+    var depth = 0;
     return function ${safeName(fnName)}(${paramNames.join(", ")}) {
-      ${writeStatusZero}
-      ${writes.join("\n      ")}
-      var scalarRet = ${callExpr};
-      ${statusCheck}
-      ${readRet}
+      var saved = depth > 0 ? mem.readBytes(${base}, ${layoutSize}) : undefined;
+      depth++;
+      try {
+        ${writeStatusZero}
+        ${writes.join("\n        ")}
+        var scalarRet = ${callExpr};
+        ${statusCheck}
+        ${readRet}
+      } finally {
+        depth--;
+        if (saved !== undefined) mem.writeBytes(${base}, saved);
+      }
     };
   `;
 

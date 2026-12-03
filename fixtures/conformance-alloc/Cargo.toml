@@ -1,0 +1,9 @@
+[package]
+name = "conformance-alloc"
+edition = "2021"
+version = "0.22.0"
+license = "MPL-2.0"
+publish = false
+
+[lib]
+name = "conformance_alloc"

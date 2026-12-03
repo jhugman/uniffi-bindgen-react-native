@@ -3,6 +3,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
+// Raw callback registration on napi, against hand-written definitions: the bare
+// callback path, a vtable whose methods report through a status argument rather
+// than an out-return, and callbacks Rust makes from another thread.
+//
+// What a generated sync callback method does (every scalar width, RustBuffer
+// arguments and returns, errors) is the conformance suite's rung 6, in
+// fixtures/conformance-sync, which runs on every sync player. The cross-thread
+// tests stay here until rung 11 covers them.
 import { test } from "node:test";
 import assert from "node:assert";
 import lib from "../lib.js";
@@ -297,125 +305,6 @@ test("VTable: non-blocking callback invoked from another thread (fire-and-forget
   assert.strictEqual(notifiedHandle, 42n);
 });
 
-test("VTable: callback receives RustBuffer arg (same-thread)", () => {
-  const lib = openLib();
-  const nm = lib.register({
-    symbols: SYMBOLS,
-    structs: {
-      BufferProcessorVTable: [
-        { name: "process", type: FfiType.Callback("vtable_process") },
-        { name: "free", type: FfiType.Callback("vtable_buf_free") },
-      ],
-    },
-    callbacks: {
-      vtable_process: {
-        args: [FfiType.UInt64, FfiType.RustBuffer],
-        ret: FfiType.UInt32,
-        hasRustCallStatus: true,
-      },
-      vtable_buf_free: {
-        args: [FfiType.UInt64],
-        ret: FfiType.Void,
-        hasRustCallStatus: true,
-      },
-    },
-    functions: {
-      uniffi_test_fn_init_buffer_vtable: {
-        args: [FfiType.Reference(FfiType.Struct("BufferProcessorVTable"))],
-        ret: FfiType.Void,
-        hasRustCallStatus: true,
-      },
-      uniffi_test_fn_use_buffer_vtable: {
-        args: [FfiType.UInt64],
-        ret: FfiType.UInt32,
-        hasRustCallStatus: true,
-      },
-    },
-  });
-
-  const status1 = { code: 0 };
-  nm.uniffi_test_fn_init_buffer_vtable(
-    {
-      process: (handle, data, callStatus) => {
-        callStatus.code = 0;
-        // data should be Uint8Array [1, 2, 3, 4, 5]
-        // Return the sum of bytes as u32
-        let sum = 0;
-        for (const b of data) sum += b;
-        return sum;
-      },
-      free: (handle, callStatus) => {
-        callStatus.code = 0;
-      },
-    },
-    status1,
-  );
-  assert.strictEqual(status1.code, 0);
-
-  const status2 = { code: 0 };
-  const result = nm.uniffi_test_fn_use_buffer_vtable(1n, status2);
-  assert.strictEqual(status2.code, 0);
-  assert.strictEqual(result, 15); // 1+2+3+4+5
-});
-
-test("VTable: callback returns RustBuffer (same-thread)", () => {
-  const lib = openLib();
-  const nm = lib.register({
-    symbols: SYMBOLS,
-    structs: {
-      BufferReturnerVTable: [
-        { name: "get_data", type: FfiType.Callback("vtable_get_data") },
-        { name: "free", type: FfiType.Callback("vtable_ret_free") },
-      ],
-    },
-    callbacks: {
-      vtable_get_data: {
-        args: [FfiType.UInt64],
-        ret: FfiType.RustBuffer,
-        hasRustCallStatus: true,
-      },
-      vtable_ret_free: {
-        args: [FfiType.UInt64],
-        ret: FfiType.Void,
-        hasRustCallStatus: true,
-      },
-    },
-    functions: {
-      uniffi_test_fn_init_buffer_returner_vtable: {
-        args: [FfiType.Reference(FfiType.Struct("BufferReturnerVTable"))],
-        ret: FfiType.Void,
-        hasRustCallStatus: true,
-      },
-      uniffi_test_fn_use_buffer_returner: {
-        args: [FfiType.UInt64],
-        ret: FfiType.UInt32,
-        hasRustCallStatus: true,
-      },
-    },
-  });
-
-  const status1 = { code: 0 };
-  nm.uniffi_test_fn_init_buffer_returner_vtable(
-    {
-      get_data: (handle, callStatus) => {
-        callStatus.code = 0;
-        // Return a Uint8Array — should be converted to RustBuffer
-        return new Uint8Array([10, 20, 30, 40]);
-      },
-      free: (handle, callStatus) => {
-        callStatus.code = 0;
-      },
-    },
-    status1,
-  );
-  assert.strictEqual(status1.code, 0);
-
-  const status2 = { code: 0 };
-  const result = nm.uniffi_test_fn_use_buffer_returner(1n, status2);
-  assert.strictEqual(status2.code, 0);
-  assert.strictEqual(result, 100); // 10+20+30+40
-});
-
 test("VTable: callback returns RustBuffer from another thread", async () => {
   const lib = openLib();
   const nm = lib.register({
@@ -569,7 +458,7 @@ test("VTable: callback receives RustBuffer arg from another thread", async () =>
   assert.strictEqual(result, 60); // 10+20+30
 });
 
-// --- Shared ScalarEchoVTable registration definitions ---
+// --- ScalarEchoVTable registration definitions ---
 
 const SCALAR_ECHO_VTABLE_STRUCT = [
   { name: "echo_u8", type: FfiType.Callback("vt_echo_u8") },
@@ -686,123 +575,6 @@ function registerScalarEchoVTable(extraFunctions = {}) {
 
   return nm;
 }
-
-test("VTable: scalar echo \u2014 all types round-trip (same-thread)", () => {
-  const nm = registerScalarEchoVTable({
-    uniffi_test_fn_echo_u8_via_vtable: {
-      args: [FfiType.UInt64, FfiType.UInt8],
-      ret: FfiType.UInt8,
-      hasRustCallStatus: true,
-    },
-    uniffi_test_fn_echo_i8_via_vtable: {
-      args: [FfiType.UInt64, FfiType.Int8],
-      ret: FfiType.Int8,
-      hasRustCallStatus: true,
-    },
-    uniffi_test_fn_echo_u16_via_vtable: {
-      args: [FfiType.UInt64, FfiType.UInt16],
-      ret: FfiType.UInt16,
-      hasRustCallStatus: true,
-    },
-    uniffi_test_fn_echo_i16_via_vtable: {
-      args: [FfiType.UInt64, FfiType.Int16],
-      ret: FfiType.Int16,
-      hasRustCallStatus: true,
-    },
-    uniffi_test_fn_echo_u32_via_vtable: {
-      args: [FfiType.UInt64, FfiType.UInt32],
-      ret: FfiType.UInt32,
-      hasRustCallStatus: true,
-    },
-    uniffi_test_fn_echo_i32_via_vtable: {
-      args: [FfiType.UInt64, FfiType.Int32],
-      ret: FfiType.Int32,
-      hasRustCallStatus: true,
-    },
-    uniffi_test_fn_echo_u64_via_vtable: {
-      args: [FfiType.UInt64, FfiType.UInt64],
-      ret: FfiType.UInt64,
-      hasRustCallStatus: true,
-    },
-    uniffi_test_fn_echo_i64_via_vtable: {
-      args: [FfiType.UInt64, FfiType.Int64],
-      ret: FfiType.Int64,
-      hasRustCallStatus: true,
-    },
-    uniffi_test_fn_echo_f32_via_vtable: {
-      args: [FfiType.UInt64, FfiType.Float32],
-      ret: FfiType.Float32,
-      hasRustCallStatus: true,
-    },
-    uniffi_test_fn_echo_f64_via_vtable: {
-      args: [FfiType.UInt64, FfiType.Float64],
-      ret: FfiType.Float64,
-      hasRustCallStatus: true,
-    },
-  });
-
-  const s = () => ({ code: 0 });
-
-  // Integer types — including boundary values
-  assert.strictEqual(nm.uniffi_test_fn_echo_u8_via_vtable(1n, 0, s()), 0);
-  assert.strictEqual(nm.uniffi_test_fn_echo_u8_via_vtable(1n, 255, s()), 255);
-  assert.strictEqual(nm.uniffi_test_fn_echo_i8_via_vtable(1n, -128, s()), -128);
-  assert.strictEqual(nm.uniffi_test_fn_echo_i8_via_vtable(1n, 127, s()), 127);
-  assert.strictEqual(nm.uniffi_test_fn_echo_u16_via_vtable(1n, 0, s()), 0);
-  assert.strictEqual(
-    nm.uniffi_test_fn_echo_u16_via_vtable(1n, 65535, s()),
-    65535,
-  );
-  assert.strictEqual(
-    nm.uniffi_test_fn_echo_i16_via_vtable(1n, -32768, s()),
-    -32768,
-  );
-  assert.strictEqual(
-    nm.uniffi_test_fn_echo_i16_via_vtable(1n, 32767, s()),
-    32767,
-  );
-  assert.strictEqual(nm.uniffi_test_fn_echo_u32_via_vtable(1n, 0, s()), 0);
-  assert.strictEqual(
-    nm.uniffi_test_fn_echo_u32_via_vtable(1n, 4294967295, s()),
-    4294967295,
-  );
-  assert.strictEqual(
-    nm.uniffi_test_fn_echo_i32_via_vtable(1n, -2147483648, s()),
-    -2147483648,
-  );
-  assert.strictEqual(
-    nm.uniffi_test_fn_echo_i32_via_vtable(1n, 2147483647, s()),
-    2147483647,
-  );
-  assert.strictEqual(nm.uniffi_test_fn_echo_u64_via_vtable(1n, 0n, s()), 0n);
-  assert.strictEqual(
-    nm.uniffi_test_fn_echo_u64_via_vtable(1n, 9007199254740993n, s()),
-    9007199254740993n,
-  );
-  assert.strictEqual(
-    nm.uniffi_test_fn_echo_i64_via_vtable(1n, -9007199254740993n, s()),
-    -9007199254740993n,
-  );
-  assert.strictEqual(nm.uniffi_test_fn_echo_i64_via_vtable(1n, 0n, s()), 0n);
-
-  // Floating point — including boundary values
-  const f32Result = nm.uniffi_test_fn_echo_f32_via_vtable(1n, 3.14, s());
-  assert.ok(
-    Math.abs(f32Result - 3.14) < 0.01,
-    `f32 echo: expected ~3.14, got ${f32Result}`,
-  );
-  assert.strictEqual(nm.uniffi_test_fn_echo_f32_via_vtable(1n, 0, s()), 0);
-  assert.strictEqual(
-    nm.uniffi_test_fn_echo_f64_via_vtable(1n, 2.718281828, s()),
-    2.718281828,
-  );
-  assert.strictEqual(nm.uniffi_test_fn_echo_f64_via_vtable(1n, 0, s()), 0);
-  assert.strictEqual(nm.uniffi_test_fn_echo_f64_via_vtable(1n, -0, s()), -0);
-  assert.strictEqual(
-    nm.uniffi_test_fn_echo_f64_via_vtable(1n, Number.MAX_SAFE_INTEGER, s()),
-    Number.MAX_SAFE_INTEGER,
-  );
-});
 
 test("VTable: scalar echo \u2014 all types round-trip (cross-thread)", async () => {
   const nm = registerScalarEchoVTable({

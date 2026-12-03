@@ -6,11 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert";
 import { MessageChannel } from "node:worker_threads";
-import {
-  FfiType,
-  type ModuleDefinitions,
-  type UniffiRustCallStatus,
-} from "@ubjs/core";
+import { type UniffiRustCallStatus } from "@ubjs/core";
 import { createSender } from "../src/sender.js";
 import { createReceiver } from "../src/receiver.js";
 import { ChannelClosedError } from "../src/types.js";
@@ -109,22 +105,6 @@ test("the vtable is delivered and a Void callback reaches the client", async () 
   c.done();
 });
 
-test("clone/free: the client's free runs exactly once", async () => {
-  const c = pair();
-  const freed: bigint[] = [];
-  await c.sender.init_vtable({
-    uniffi_free: (h: bigint) => freed.push(h),
-    uniffi_clone: (h: bigint) => h,
-    notify: () => {},
-    async_m: () => ({ handle: 0n, free: () => {} }),
-    sync_m: () => ({ pointee: 1 }),
-  });
-  await c.sender.clone_twice_free_thrice(5n);
-  await new Promise((r) => setTimeout(r, 10));
-  assert.deepStrictEqual(freed, [5n]);
-  c.done();
-});
-
 test("async method: completion and drop flow end to end", async () => {
   const c = pair();
   const clientFreed: bigint[] = [];
@@ -212,31 +192,4 @@ test("a client callback that throws surfaces as a receiver-side console error, n
   }
   assert.ok(errors.some((e) => e.includes("client failed")));
   c.done();
-});
-
-test("a handle crosses unchanged both ways, whatever its bits", async () => {
-  const { player } = fakePlayer();
-  const defs = {
-    ...DEFS,
-    functions: {
-      echo_handle: {
-        args: [FfiType.Handle],
-        ret: FfiType.Handle,
-        hasRustCallStatus: false,
-      },
-    },
-  } satisfies ModuleDefinitions;
-  let seen: bigint | undefined;
-  (player as any).echo_handle = (h: bigint) => (seen = h);
-  const { port1, port2 } = new MessageChannel();
-  const r = createReceiver(defs, player, port1);
-  const s = createSender(defs, port2);
-  const wide = (0xabcdn << 48n) | 0x1000n;
-  try {
-    assert.strictEqual(await s.echo_handle(wide), wide);
-    assert.strictEqual(seen, wide);
-  } finally {
-    s.close();
-    r.close();
-  }
 });

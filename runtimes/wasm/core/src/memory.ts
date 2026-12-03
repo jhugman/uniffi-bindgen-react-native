@@ -37,6 +37,9 @@ export class Memory {
   readU8(ptr: number): number {
     return this.dv().getUint8(ptr);
   }
+  readU16(ptr: number): number {
+    return this.dv().getUint16(ptr, true);
+  }
   readU32(ptr: number): number {
     return this.dv().getUint32(ptr, true);
   }
@@ -55,6 +58,9 @@ export class Memory {
 
   writeU8(ptr: number, v: number) {
     this.dv().setUint8(ptr, v);
+  }
+  writeU16(ptr: number, v: number) {
+    this.dv().setUint16(ptr, v, true);
   }
   writeU32(ptr: number, v: number) {
     this.dv().setUint32(ptr, v, true);

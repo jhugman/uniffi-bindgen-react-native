@@ -56,7 +56,7 @@ export const DEFS = {
     sync_method: {
       args: [FfiType.Handle],
       ret: FfiType.Int8,
-      hasRustCallStatus: false,
+      hasRustCallStatus: true,
     },
     init_vtable2: {
       args: [FfiType.Reference(FfiType.Struct("VT2"))],
@@ -145,6 +145,8 @@ export function fakePlayer() {
     dropped: undefined as any,
     // Async entries whose signal was aborted before they finished.
     cancelled: 0,
+    // What a refused sync callback handed back to the player, unchanged.
+    syncResult: undefined as unknown,
   };
   const player: RegisteredPlayer = {
     rustbuffer_alloc: (n) => new Uint8Array(n),
@@ -181,7 +183,18 @@ export function fakePlayer() {
       state.dropped = state.vtable.async_m(h, complete, 42n);
     },
     drop_async: () => state.dropped.free(state.dropped.handle),
-    sync_method: (h: bigint) => state.vtable.sync_m(h),
+    // Models uniffi's `unwind`: a non-zero result code becomes the call's status.
+    sync_method: (
+      h: bigint,
+      status: { code: number; errorBuf?: Uint8Array },
+    ) => {
+      const result = state.vtable.sync_m(h);
+      state.syncResult = result;
+      if (result.code !== 0) {
+        status.code = result.code;
+        status.errorBuf = result.errorBuf;
+      }
+    },
     init_vtable2: (vt: any) => {
       state.vtable2 = vt;
     },

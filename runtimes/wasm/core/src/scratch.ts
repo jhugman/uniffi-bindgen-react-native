@@ -37,13 +37,12 @@ export class Scratch {
    * push/pop cycle for the arena's lifetime.
    *
    * Note: the returned region is a SINGLE address shared across every caller
-   * that holds it. It is suitable only for transient scratch within a single
-   * synchronous call frame — callers must not assume its contents survive
-   * across re-entry. If the wasm export whose dispatcher owns this region is
+   * that holds it. If the wasm export whose dispatcher owns this region is
    * synchronously re-entered (e.g. via a JS callback that calls the same
-   * export), the inner call will overwrite the outer call's scratch (status
-   * byte, sret slot, lowered arg buffers). Callers that need re-entrant
-   * isolation must use `push`/`pop` per call instead of reserving up front.
+   * export), the inner call overwrites the outer call's scratch (status byte,
+   * sret slot, lowered arg buffers). The dispatchers in `call.ts` save the
+   * region before a nested call and restore it after; any other holder must
+   * do the same, or use `push`/`pop` per call.
    */
   reserve(size: number): number {
     if (this.hasPushed) {

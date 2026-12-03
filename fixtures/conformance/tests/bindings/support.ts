@@ -7,7 +7,18 @@
 // Names and byte helpers the rung scripts share. The scripts talk to the
 // player directly, below the generated bindings, so they spell out the FFI
 // names and the RustBuffer layouts themselves.
-import type { CaseContext } from "@/conformance";
+import { fromUtf8 } from "@/conformance-support";
+
+// Rungs 1–4 import these from here; they live in the runner's support module
+// so that every rung script shares one copy.
+export {
+  BIG,
+  deserializeBytes,
+  fromUtf8,
+  liftAndFree,
+  serializeBytes,
+  utf8,
+} from "@/conformance-support";
 
 export const NS = "uniffi_uniffi_conformance";
 
@@ -31,63 +42,12 @@ export function freeFn(obj: string): string {
   return `${NS}_fn_free_${obj.toLowerCase()}`;
 }
 
+/** The init function that registers a trait's vtable with Rust. */
+export function initVtableFn(trait: string): string {
+  return `${NS}_fn_init_callback_vtable_${trait.toLowerCase()}`;
+}
+
 export const LEAK_COUNTER = fn("harness_live_allocations");
-
-/** A big payload, 64 KiB: big enough that one leaked buffer is unmistakable. */
-export const BIG = 64 * 1024;
-
-// Hermes has no TextEncoder or TextDecoder; percent-encoding is UTF-8.
-export function utf8(s: string): Uint8Array {
-  const encoded = encodeURIComponent(s);
-  const bytes: number[] = [];
-  for (let i = 0; i < encoded.length; i++) {
-    if (encoded.charAt(i) === "%") {
-      bytes.push(parseInt(encoded.substr(i + 1, 2), 16));
-      i += 2;
-    } else {
-      bytes.push(encoded.charCodeAt(i));
-    }
-  }
-  return new Uint8Array(bytes);
-}
-
-export function fromUtf8(b: Uint8Array): string {
-  let encoded = "";
-  for (let i = 0; i < b.length; i++) {
-    encoded += b[i] < 16 ? "%0" : "%";
-    encoded += b[i].toString(16);
-  }
-  return decodeURIComponent(encoded);
-}
-
-/** A big-endian i32 length, then the bytes. */
-export function serializeBytes(b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(4 + b.length);
-  new DataView(out.buffer).setInt32(0, b.length, false);
-  out.set(b, 4);
-  return out;
-}
-
-export function deserializeBytes(b: Uint8Array): Uint8Array {
-  const length = new DataView(b.buffer, b.byteOffset, b.byteLength).getInt32(
-    0,
-    false,
-  );
-  return b.slice(4, 4 + length);
-}
-
-/** Lifts a returned buffer, then frees it, even when the lift throws. */
-export function liftAndFree<T>(
-  t: CaseContext,
-  view: Uint8Array,
-  lift: (view: Uint8Array) => T,
-): T {
-  try {
-    return lift(view);
-  } finally {
-    t.free(view);
-  }
-}
 
 /**
  * Lifts an `R03Error`: a big-endian i32 variant, 1-based, then a u32 for
