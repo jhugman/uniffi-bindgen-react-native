@@ -29,24 +29,14 @@ pub fn run_test(crate_name: &str, test_script: &str, _target_tmpdir: &str) {
     run_test_runner(Utf8Path::new(test_script));
 }
 
-/// Run a conformance rung script under the Napi flavor, and check its summary.
-///
-/// Called from `build_conformance_testcases!`-generated `#[test]` functions.
-pub fn run_conformance(crate_name: &str, test_script: &str, _target_tmpdir: &str) {
-    conformance::run_filtered(|filter| run_rung(crate_name, test_script, filter));
-}
+crate::conformance::conformance_entry_points!();
 
-/// As [`run_conformance`], but unfiltered, and returning the failure so a
-/// selftest can expect one.
-pub fn try_run_conformance(
+fn run_rung(
     crate_name: &str,
     test_script: &str,
     _target_tmpdir: &str,
+    filter: Option<&str>,
 ) -> Result<(), String> {
-    run_rung(crate_name, test_script, None)
-}
-
-fn run_rung(crate_name: &str, test_script: &str, filter: Option<&str>) -> Result<(), String> {
     let _lock = crate::lock_fixture();
     let (fixture_dir, ts_dir) = build_and_generate(crate_name);
     conformance::write_host_module(&ts_dir, &napi_host(filter));

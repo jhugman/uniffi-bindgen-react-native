@@ -88,22 +88,7 @@ pub fn run_test(crate_name: &str, test_script: &str, target_tmpdir: &str) {
     crate::run_tsx_with_preload(test_script, &bootstrap);
 }
 
-/// Run a conformance rung script under the Wasm2 flavor, and check its summary.
-///
-/// Called from `build_conformance_testcases!`-generated `#[test]` functions.
-pub fn run_conformance(crate_name: &str, test_script: &str, target_tmpdir: &str) {
-    conformance::run_filtered(|filter| run_rung(crate_name, test_script, target_tmpdir, filter));
-}
-
-/// As [`run_conformance`], but unfiltered, and returning the failure so a
-/// selftest can expect one.
-pub fn try_run_conformance(
-    crate_name: &str,
-    test_script: &str,
-    target_tmpdir: &str,
-) -> Result<(), String> {
-    run_rung(crate_name, test_script, target_tmpdir, None)
-}
+crate::conformance::conformance_entry_points!();
 
 fn run_rung(
     crate_name: &str,

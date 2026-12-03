@@ -4,10 +4,10 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
 ubrn_macros::build_conformance_testcases! {
-    "tests/bindings/r01_scalars.ts" => [Napi, Wasm2, Jsi2],
-    "tests/bindings/r02_buffers.ts" => [Napi, Wasm2, Jsi2],
-    "tests/bindings/r03_errors.ts" => [Napi, Wasm2, Jsi2],
-    "tests/bindings/r04_handles.ts" => [Napi, Wasm2, Jsi2],
+    "tests/bindings/r01_scalars.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
+    "tests/bindings/r02_buffers.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
+    "tests/bindings/r03_errors.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
+    "tests/bindings/r04_handles.ts" => [Napi, Wasm2, Jsi2, AsyncWasm, AsyncNapi],
 }
 
 // A suite that cannot fail proves nothing, so each flavour runs a script
@@ -44,5 +44,5 @@ mod selftest {
         )*};
     }
 
-    selftests!(napi, wasm2, jsi2);
+    selftests!(napi, wasm2, jsi2, async_wasm, async_napi);
 }

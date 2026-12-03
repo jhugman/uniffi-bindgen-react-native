@@ -41,6 +41,20 @@ function sameBytes(
   }
 }
 
+// An argument after the call: a direct player leaves it as it was; a channel
+// may have transferred its buffer, which detaches it (byteLength 0).
+function argumentAfter(
+  t: CaseContext,
+  arg: Uint8Array,
+  before: Uint8Array,
+  what: string,
+) {
+  if (t.profile === "async" && arg.byteLength === 0) {
+    return;
+  }
+  sameBytes(t, arg, before, what);
+}
+
 function pattern(n: number): Uint8Array {
   const b = new Uint8Array(n);
   for (let i = 0; i < n; i++) {
@@ -77,7 +91,7 @@ defineCase({
 
 defineCase({
   id: "r02.plain-view-argument",
-  rule: "A Uint8Array the player did not allocate is accepted as an argument and stays the caller's.",
+  rule: "A Uint8Array the player did not allocate is accepted as an argument. A direct player leaves it the caller's; a channel may transfer it, so a caller never reads an argument after the call.",
   profiles: ALL,
   needs: [],
   leakCheck: true,
@@ -85,7 +99,7 @@ defineCase({
     const arg = utf8(repeat("x", BIG));
     const s = await echoString(t, arg);
     t.assert.assertTrue(s.length === BIG, `echoed ${s.length} chars`);
-    sameBytes(t, arg, utf8(repeat("x", BIG)), "the argument afterwards");
+    argumentAfter(t, arg, utf8(repeat("x", BIG)), "the argument afterwards");
   },
 });
 
@@ -95,6 +109,8 @@ defineCase({
   profiles: ALL,
   needs: [],
   leakCheck: true,
+  // On the async profile the view is a plain one the sender made, not one
+  // the player allocated: this lowers it like any other argument.
   async run(t) {
     const expected = serializeBytes(pattern(BIG - 4));
     const view = t.alloc(BIG);
@@ -115,7 +131,9 @@ defineCase({
   needs: [],
   leakCheck: true,
   // `b` must be the allocation that grows memory, and on a shared instance an
-  // earlier case may already have grown it past 64 MiB.
+  // earlier case may already have grown it past 64 MiB. On the async profile
+  // both views are plain ones the sender made, not ones the player allocated,
+  // and the receiver lowers them like any other argument.
   isolate: true,
   async run(t) {
     const bytes = pattern(4096);
@@ -140,6 +158,8 @@ defineCase({
   profiles: ALL,
   needs: [],
   leakCheck: true,
+  // On the async profile this never crosses the port: a sender's
+  // `rustbuffer_alloc` is a plain Uint8Array and its `rustbuffer_free` a no-op.
   async run(t) {
     const view = t.alloc(BIG);
     view[0] = 1;
@@ -153,6 +173,7 @@ defineCase({
   rule: "`rustbuffer_alloc(0)` returns an empty view that can be freed.",
   profiles: ALL,
   needs: [],
+  // On the async profile this never crosses the port, as for alloc-then-free.
   async run(t) {
     const view = t.alloc(0);
     t.assert.assertTrue(view.byteLength === 0, `byteLength ${view.byteLength}`);
@@ -215,12 +236,15 @@ defineCase({
   needs: [],
   async run(t) {
     const arg = serializeBytes(new Uint8Array([10, 20, 30]));
+    // A channel may detach the argument, so the comparison uses a copy.
+    const before = arg.slice(0);
     const view = await t.call<Uint8Array>(fn("r02_echo_bytes"), arg);
+    // In the lift, so before the free: napi frees at once.
     liftAndFree(t, view, (v) => {
-      sameBytes(t, v, arg, "echo_bytes");
+      sameBytes(t, v, before, "echo_bytes");
       v[4] = 0xff;
     });
-    t.assert.assertEqual(arg[4], 10, "the argument's first byte");
+    argumentAfter(t, arg, before, "the argument");
   },
 });
 
@@ -250,6 +274,13 @@ defineCase({
   leakCheck: true,
   expectLeak: true,
   async run(t) {
+    // On a channel a returned view is a JS-owned copy, and the receiver has
+    // already freed Rust's buffer, so the only leak a channel's caller can
+    // cause is in Rust.
+    if (t.profile === "async") {
+      await t.call(fn("harness_leak"), BIG);
+      return;
+    }
     canaryLeaks.push(
       await t.call<Uint8Array>(fn("r02_echo_string"), utf8(repeat("x", BIG))),
     );

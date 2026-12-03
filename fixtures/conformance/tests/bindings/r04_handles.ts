@@ -73,4 +73,40 @@ defineCase({
   },
 });
 
+defineCase({
+  id: "r04.calls-take-effect-in-order",
+  rule: "Calls sent without awaiting take effect in the order they were sent: a clone lands before the free sent after it.",
+  profiles: ALL,
+  needs: [],
+  leakCheck: true,
+  // Pins that the clone lands before the free. The in-flight count shows it,
+  // given that the count is read after the free (the port keeps them in
+  // order): it reads `before + 1` only if the clone landed first. The final
+  // `live_counters()` reading `before` is what shows `get` consumed the
+  // clone's reference.
+  // It cannot pin a `get` overtaking the clone or the free; that would be a
+  // use-after-free, which no counter observes reliably. uniffi's clone returns
+  // the handle it was given, so every message carries the same `h`; the live
+  // count, not the handle, shows the order. This mirrors generated `--async`
+  // code, whose `clonePointer` fires the clone without awaiting it and relies
+  // on the port's order. On the sync profile the order holds trivially. `get`
+  // consumes the clone's reference and drops the object, so nothing is freed
+  // afterwards: a free here would free a dropped object.
+  async run(t) {
+    const live = () => t.call<number>(fn("r04_live_counters"));
+    const before = await live();
+    const h = await t.call<bigint>(ctor(OBJ, "new"), 5);
+    const [cloned, , inFlight, got] = await Promise.all([
+      t.call<bigint>(cloneFn(OBJ), h),
+      t.call(freeFn(OBJ), h),
+      live(),
+      t.call<number>(method(OBJ, "get"), h),
+    ]);
+    t.assert.assertEqual(cloned, h, "the clone's handle");
+    t.assert.assertEqual(inFlight, before + 1, "in flight, after the clone");
+    t.assert.assertEqual(got, 5);
+    t.assert.assertEqual(await live(), before, "after get drops the object");
+  },
+});
+
 runRung(4, host, TODO, { leakCounter: LEAK_COUNTER });

@@ -11,6 +11,8 @@
 
 use camino::{Utf8Path, Utf8PathBuf};
 
+use crate::conformance;
+
 pub fn run_test(crate_name: &str, test_script: &str, target_tmpdir: &str) {
     let _lock = crate::lock_fixture();
     let p = crate::wasm2::prepare(crate_name, target_tmpdir, crate::Flavor::AsyncWasm);
@@ -21,6 +23,109 @@ pub fn run_test(crate_name: &str, test_script: &str, target_tmpdir: &str) {
         crate::Flavor::AsyncWasm,
     ));
     crate::run_tsx_with_preload(test_script, &bootstrap);
+}
+
+crate::conformance::conformance_entry_points!();
+
+// No preload: the host spawns its own Workers, so the generated
+// `uniffiInitAsync` never runs.
+fn run_rung(
+    crate_name: &str,
+    test_script: &str,
+    target_tmpdir: &str,
+    filter: Option<&str>,
+) -> Result<(), String> {
+    let _lock = crate::lock_fixture();
+    let p = crate::wasm2::prepare(crate_name, target_tmpdir, crate::Flavor::AsyncWasm);
+    write_worker_files(&p.ts_dir, worker_source(&p.ts_dir, &p.lib_stem));
+    conformance::write_host_module(&p.ts_dir, &channel_host("async-wasm", "[]", true, filter));
+    let _tsconfig_guard = crate::CleanupFile::new(crate::write_fixture_tsconfig(
+        &p.fixture_dir,
+        crate::Flavor::AsyncWasm,
+    ));
+    conformance::run_rung_script(&["--expose-gc", "--experimental-wasm-modules"], test_script)
+}
+
+/// A channel flavour's `ConformanceHost`: each `open` starts a Worker on
+/// [`WORKER_BOOTSTRAP_FILE`] and returns a sender over the bindgen's merged
+/// table, so the generated `initialize()` never runs. `capabilities` is a
+/// TypeScript array literal. With `fresh`, an isolated case gets a Worker of
+/// its own; without it, it shares the first.
+///
+/// `close` ends every Worker: a live one would keep node running after the
+/// summary. It fails if any Worker crashed during the run.
+pub(crate) fn channel_host(
+    flavour: &str,
+    capabilities: &str,
+    fresh: bool,
+    filter: Option<&str>,
+) -> String {
+    let filter = conformance::filter_literal(filter);
+    let fresh = if fresh { " fresh: open," } else { "" };
+    format!(
+        r#"import {{ writeSync }} from "node:fs";
+import {{ MessageChannel, Worker }} from "node:worker_threads";
+import {{ createSender }} from "@ubjs/worker";
+import type {{ ConformanceHost }} from "@/conformance";
+import {{ PLAYER_DEFINITIONS }} from "./{DEFINITIONS_MODULE}";
+const opened: {{ sender: {{ close(): void }}; worker: Worker; terminating: boolean }}[] = [];
+const crashed: string[] = [];
+async function open(): Promise<any> {{
+  const ch = new MessageChannel();
+  const worker = new Worker(new URL("./{WORKER_BOOTSTRAP_FILE}", import.meta.url), {{
+    workerData: {{ port: ch.port1 }}, transferList: [ch.port1], execArgv: [],
+  }});
+  const sender: any = createSender(PLAYER_DEFINITIONS, ch.port2);
+  // A node MessagePort emits `close` when its far end goes, but
+  // `@ubjs/worker` listens only for a `closed` thenable, which node ports
+  // lack: without this, every call to a dead Worker waits out its case
+  // timeout. A Worker that fails to load emits both `error` and `exit`;
+  // report it once.
+  let dead = false;
+  const failed = (why: string) => {{
+    if (dead) return;
+    dead = true;
+    writeSync(2, `worker failed: ${{why}}\n`);
+    sender.close();
+  }};
+  // A crash is a far-end failure a case may not see, as when a Worker dies
+  // after its last reply, so `close` fails the run with it. `terminate()`
+  // raises no `error` but exits with code 1, so only the exit of a Worker
+  // the host is terminating is ignored.
+  const o = {{ sender, worker, terminating: false }};
+  worker.on("error", (e) => {{
+    crashed.push(String(e));
+    failed(String(e));
+  }});
+  worker.on("exit", (code) => {{
+    if (o.terminating) return;
+    if (code !== 0) crashed.push(`exited with ${{code}}`);
+    failed(`exited with ${{code}}`);
+  }});
+  opened.push(o);
+  // Wait for the Worker to answer once, so its start-up (tsx, the
+  // bindings, the library) isn't charged to the first case's timeout,
+  // and a Worker that fails to load fails here. Not through a case, so
+  // coverage doesn't count it.
+  const version = Object.keys(sender).filter((k) => /_uniffi_contract_version$/.test(k))[0];
+  await sender[version]();
+  return sender;
+}}
+export const host: ConformanceHost = {{
+  flavour: "{flavour}", profile: "async", capabilities: {capabilities}, filter: {filter},
+  open,{fresh}
+  close: async () => {{
+    for (const o of opened) {{
+      o.terminating = true;
+      o.sender.close();
+      await o.worker.terminate();
+    }}
+    if (crashed.length > 0) throw new Error(`a Worker crashed: ${{crashed.join("; ")}}`);
+  }},
+  log: (line) => {{ writeSync(1, line + "\n"); }},
+}};
+"#
+    )
 }
 
 const WORKER_FILE: &str = "uniffi-worker.async-wasm.ts";
@@ -45,8 +150,7 @@ pub(crate) const DEFINITIONS_MODULE: &str = "player-definitions";
 /// The Worker is unref'd once initialised: the sender refs its port while a
 /// call is outstanding, so a finished script exits.
 pub(crate) fn write_node_bootstrap(ts_dir: &Utf8Path, worker_src: String) -> Utf8PathBuf {
-    write_generated(ts_dir, WORKER_FILE, worker_src);
-    write_worker_bootstrap(ts_dir);
+    write_worker_files(ts_dir, worker_src);
 
     // No-op today (this file only ever runs on the main thread), but keeps a
     // future execArgv change from making the Worker spawn a Worker.
@@ -79,6 +183,13 @@ pub(crate) fn write_node_bootstrap(ts_dir: &Utf8Path, worker_src: String) -> Utf
          }}\n"
     );
     write_generated(ts_dir, "uniffi-bootstrap.async-wasm.ts", src)
+}
+
+/// Write the Worker's entry, `worker_src`, and the plain-JS shim that loads
+/// it ([`WORKER_BOOTSTRAP_FILE`], the file a `Worker` is started on).
+pub(crate) fn write_worker_files(ts_dir: &Utf8Path, worker_src: String) {
+    write_generated(ts_dir, WORKER_FILE, worker_src);
+    write_worker_bootstrap(ts_dir);
 }
 
 /// Writes one generated module into `ts_dir` and returns its path.

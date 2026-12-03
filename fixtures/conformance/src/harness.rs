@@ -13,6 +13,7 @@
 // freed memory it did not allocate here, and hiding that would hide a bug.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Mutex;
 
 static LIVE: AtomicI32 = AtomicI32::new(0);
 
@@ -42,4 +43,16 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 #[uniffi::export]
 pub fn harness_live_allocations() -> i32 {
     LIVE.load(Ordering::Relaxed)
+}
+
+// Kept reachable rather than `mem::forget`-ten: the wasm32 build is
+// `--release`, and the optimiser may remove an allocation nothing uses, and
+// the count with it. `GlobalAlloc`'s docs say not to rely on an allocation
+// happening at all.
+static LEAKED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// Leak `len` bytes for good, for a leak canary that needs a leak in Rust.
+#[uniffi::export]
+pub fn harness_leak(len: u32) {
+    LEAKED.lock().unwrap().push(vec![0u8; len as usize]);
 }
