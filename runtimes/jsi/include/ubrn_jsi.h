@@ -63,6 +63,18 @@ typedef struct {
   size_t n_fields;
 } UbrnStructSpec;
 
+// One async function: its start export, which the frontend calls through
+// ubrn_jsi_call, and the four rust_future exports that finish it. Core adds
+// the four to the function table itself; the start must already be there.
+typedef struct {
+  const char* start;        // the async function's own export
+  const char* poll;
+  const char* cancel;
+  const char* complete;
+  const char* free;
+  const char* ret_tag_name; // complete's return tag, e.g. "UInt32", "RustBuffer", "Void"
+} UbrnAsyncFunctionSpec;
+
 typedef struct {
   const char* rustbuffer_alloc;
   const char* rustbuffer_free;
@@ -73,6 +85,8 @@ typedef struct {
   size_t n_callbacks;
   const UbrnStructSpec* structs;
   size_t n_structs;
+  const UbrnAsyncFunctionSpec* async_functions;  // NULL allowed when n_async_functions == 0
+  size_t n_async_functions;
 } UbrnModuleSpec;
 
 // dlopen `lib_path`, resolve symbols, build CIFs. Returns NULL on error and writes
@@ -189,6 +203,66 @@ bool ubrn_jsi_return_size(const char* tag_name, size_t* out_size);
 int ubrn_jsi_callback_arg_layout(UbrnJsiModule* m, const char* callback_name,
                                  size_t* out_total_size, size_t* out_offsets,
                                  size_t* out_sizes, size_t cap);
+
+// --- Futures ------------------------------------------------------------------
+//
+// Core runs an async function's poll loop on the host's JS thread through the
+// host's own scheduler. The host calls the start export with ubrn_jsi_call, hands
+// the returned future to ubrn_jsi_future_drive, and hears back once through
+// on_complete. Neither hook may throw: wrap each body in try { ... } catch (...) {}.
+
+#define UBRN_FUTURE_COMPLETED 0
+#define UBRN_FUTURE_ABANDONED 1
+
+typedef void (*UbrnFutureTaskFn)(void* task_data);
+
+// Run task(task_data) soon on the JS thread, never before returning: on the JS
+// thread queue it as a microtask; from any other thread post it there. Core calls
+// this from any thread, including inside a poll, so it must not block. Run each
+// task exactly once: a task never run leaves its call unsettled for good.
+typedef void (*UbrnFutureScheduleFn)(UbrnFutureTaskFn task, void* task_data, const void* host_data);
+
+// Reports a finished call, once, from a task on the JS thread. On
+// UBRN_FUTURE_COMPLETED `ret` holds the complete export's return, 8-byte
+// aligned, `ret_len` bytes, valid only during this call: copy it out. The host
+// then owns any RustBuffer in `ret` and the status's error buffer.
+// UBRN_FUTURE_ABANDONED means the module went away first; `ret_len` is then 0.
+// `status` points at a RustCallStatus; NULL, like `ret`, when abandoned.
+typedef void (*UbrnFutureCompleteFn)(void* call_data, uint8_t outcome, const void* status,
+                                     const uint8_t* ret, size_t ret_len, const void* host_data);
+
+// `schedule`, `on_complete` and whatever `host_data` reaches must stay valid for
+// the life of the process: a wake from another thread that passed its checks just
+// before ubrn_jsi_disarm can still call `schedule` after it returns. So leak this
+// state, and reach anything a reload frees only through data it never frees.
+//
+// ubrn_jsi_disarm silences only the calls in flight when it runs: a call driven
+// after it is still reported, as UBRN_FUTURE_ABANDONED, so on_complete must check
+// the host's own abort flag before touching the runtime.
+typedef struct {
+  UbrnFutureScheduleFn schedule;
+  UbrnFutureCompleteFn on_complete;
+  const void* host_data;
+} UbrnFutureHost;
+
+// Run the poll loop for `rust_future`, already started by calling `start_fn`.
+// Polls once, and never calls on_complete before returning. `host` is copied.
+// The call id, never 0; 0 on error, with err_buf written (NUL-terminated,
+// truncated to err_len): a NULL module, start_fn, host or hook, or a start_fn
+// registered without an async function spec. On error nothing is scheduled and
+// the started future is never polled or freed, so drive only what was
+// registered as async.
+uint64_t ubrn_jsi_future_drive(UbrnJsiModule* m, const char* start_fn, uint64_t rust_future,
+                               const UbrnFutureHost* host, void* call_data,
+                               char* err_buf, size_t err_len);
+
+// Cancel a call this module is driving, on the JS thread. The loop runs on to
+// complete, which reports the cancellation in its status. Does nothing for a
+// NULL module or a call already reported.
+void ubrn_jsi_future_cancel(UbrnJsiModule* m, uint64_t call_id);
+
+// Calls driven and not yet settled, by a report or by disarm. 0 for NULL.
+uint64_t ubrn_jsi_futures_in_flight(UbrnJsiModule* m);
 
 #ifdef __cplusplus
 } // extern "C"

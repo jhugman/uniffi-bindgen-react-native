@@ -355,7 +355,7 @@ The ladder is the guide; the fixtures are the gate. Add the flavour to each fixt
 
 The ladder cannot promise that every fixture then passes. Fixtures also reach surface outside the table, and these gate it:
 
-- **jsi2's async calls.** Its rung 8 and 9 cases, rung 10's wake case and rung 12's `r12.free-while-call-in-flight` are `todo` until the native async poll loop lands, so until then its async entries are covered by the `jsi2::` fixtures alone. Rung 10 covers an async callback method awaited from another thread, `String` only; the fixtures still cover the other result widths, and async callbacks awaited on the JS thread.
+- **Async callbacks beyond rung 10.** Rung 10 covers an async callback method awaited from another thread, `String` only; the fixtures still cover the other result widths, and async callbacks awaited on the JS thread.
 - **Several namespaces on one library.** The conformance crate has one namespace. `fixtures/ext-types` has four, and runs on every flavour.
 - **jsi2's string helpers.** `runtimes/jsi/cpp/shim.cpp` installs `ubrn_uniffi_internal_fn_func_ffi__string_*`, which jsi2's generated code calls to convert strings. Every fixture with a string in its API gates them on Jsi2.
 - **jsi2's finalization registry.** Rung 12 runs `globalThis.uniffi.createFinalizationRegistry` through generated code's selector. Its edge cases, BigInt edges, two registries, a cleanup that throws and the `TypeError`s, are gated by `fixtures/coverall/tests/bindings/test_jsi2_finalization_registry.ts`.

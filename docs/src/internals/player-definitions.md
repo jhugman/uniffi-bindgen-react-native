@@ -14,7 +14,7 @@ Three flavors are players and they share one table:
 | `wasm2` | `@ubjs/wasm`, pure TypeScript | `runtimes/wasm/core` |
 | `jsi2` | a C++ shim over `runtimes/core`, installed as `globalThis.uniffi` | `runtimes/core` |
 
-The bindgen emits the table into `<namespace>-ffi.ts` as a constant named `DEFINITIONS`. The table body is identical across the three flavors except for async functions, since `napi` and `wasm2` run the poll loop and `jsi2` does not (yet). Otherwise only the import that supplies the `FfiType` factory and the call that registers the table differ. See [Per-flavor differences](#per-flavor-differences).
+The bindgen emits the table into `<namespace>-ffi.ts` as a constant named `DEFINITIONS`. The table body is identical across the three flavors. Only the import that supplies the `FfiType` factory and the call that registers the table differ. See [Per-flavor differences](#per-flavor-differences).
 
 ## The root object
 
@@ -108,22 +108,7 @@ Registration turns each entry into a JavaScript function on the returned module 
 
 An entry with `async` starts a future, and the player runs that future's poll loop. Its function takes `(...args, status, signal)` and returns a Promise of the completed value, lifted as `async.ret`.
 
-A `jsi2` table lists a future-starting export as an ordinary function, beside the family the generated code polls it with:
-
-```typescript
-uniffi_uniffi_futures_fn_method_megaphone_say_after: {
-  args: [FfiType.Handle, FfiType.UInt16, FfiType.RustBuffer],
-  ret: FfiType.Handle,
-  hasRustCallStatus: false,
-},
-ffi_uniffi_futures_rust_future_complete_rust_buffer: {
-  args: [FfiType.Handle],
-  ret: FfiType.RustBuffer,
-  hasRustCallStatus: true,
-},
-```
-
-A `napi` or `wasm2` table names the family in the same start function's `async` field instead:
+Every flavor names the family in the start function's `async` field:
 
 ```typescript
 uniffi_uniffi_futures_fn_method_megaphone_say_after: {
@@ -140,9 +125,9 @@ uniffi_uniffi_futures_fn_method_megaphone_say_after: {
 },
 ```
 
-The player resolves those four exports by name and gives them UniFFI's fixed shapes, and it supplies the `RustFutureContinuationCallback` itself, so the table has no entry for it.
+The player resolves those four exports by name and gives them UniFFI's fixed shapes, and it supplies the `RustFutureContinuationCallback` itself, so the table has no entry for it. `napi` and `jsi2` run the loop in `runtimes/core` and `wasm2` in `@ubjs/core`; in each, the generated code makes one call per await.
 
-The bindgen lists every scaffolding function, object clone and free, vtable init, the contract-version export and every checksum. It never lists the `rustbuffer_*` exports; those live in `symbols`. For async functions, `napi` and `wasm2` name each future-starting export's `rust_future_poll`, `complete`, `cancel` and `free` family in `async`. `jsi2` lists that family as ordinary functions, and only when the crate has an async function, because its generated code drives the loop. The filter is `should_include_function` in [`ffi_module/builder.rs`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/ffi_module/builder.rs).
+The bindgen lists every scaffolding function, object clone and free, vtable init, the contract-version export and every checksum. It never lists the `rustbuffer_*` exports; those live in `symbols`. For async functions, every flavor names each future-starting export's `rust_future_poll`, `complete`, `cancel` and `free` family in `async` and leaves them out of `functions`. The filter is `should_include_function` in [`ffi_module/builder.rs`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/ffi_module/builder.rs).
 
 ### Call status
 
@@ -165,11 +150,11 @@ interface CallbackDef {
 }
 ```
 
-A callback entry describes a function Rust calls into JavaScript: the shape a JavaScript function must have before the generated code can pass it as a `Callback(name)`, whether as an argument or as a vtable field. The names come from UniFFI: `RustFutureContinuationCallback`, `CallbackInterface<Interface>Method<N>`, `CallbackInterfaceFree<Interface>`, `CallbackInterfaceClone<Interface>`, `ForeignFutureComplete<Type>`, and `ForeignFutureDroppedCallback`. Only `jsi2` tables list `RustFutureContinuationCallback`: the `napi` and `wasm2` players supply it themselves.
+A callback entry describes a function Rust calls into JavaScript: the shape a JavaScript function must have before the generated code can pass it as a `Callback(name)`, whether as an argument or as a vtable field. The names come from UniFFI: `RustFutureContinuationCallback`, `CallbackInterface<Interface>Method<N>`, `CallbackInterfaceFree<Interface>`, `CallbackInterfaceClone<Interface>`, `ForeignFutureComplete<Type>`, and `ForeignFutureDroppedCallback`. No table lists `RustFutureContinuationCallback`: every player supplies it itself.
 
 The JavaScript function receives one lifted value per element of `args`, using the same table as above. What it returns depends on the two flags.
 
-**Neither flag set.** The function returns the `ret` value directly, or nothing for `Void`. Free, clone and, in a `jsi2` table, the continuation callback look like this.
+**Neither flag set.** The function returns the `ret` value directly, or nothing for `Void`. Free and clone look like this.
 
 **`outReturn`.** UniFFI's vtable methods return through an out-pointer rather than a C return value: the C signature has a trailing `uniffi_out_return` (or `uniffi_out_dropped_callback`) pointer argument and returns `void`. The bindgen strips that argument from `args`, puts its pointee type in `ret`, and sets the flag. The runtime adds the pointer parameter back and writes the function's return value through it. The JavaScript side sees an ordinary return.
 
@@ -237,11 +222,11 @@ ForeignFutureDroppedCallbackStruct: [
 
 ## Per-flavor differences
 
-The table body is the same text in all three flavors, except that `napi` and `wasm2` run the poll loop: `napi` in `runtimes/core`, in Rust, and `wasm2` in `@ubjs/core`. Their tables name each async function's future family in `async`, and `jsi2` tables list it as ordinary functions (see [`functions`](#functions)). Beyond that, the template, [`wrapper-ffi-player.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/templates/wrapper-ffi-player.ts), switches only the framing.
+The table body is the same text in all three flavors. Each runs the poll loop itself: `napi` and `jsi2` in `runtimes/core`, in Rust, and `wasm2` in `@ubjs/core`, and every table names each async function's future family in `async` (see [`functions`](#functions)). The template, [`wrapper-ffi-player.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/templates/wrapper-ffi-player.ts), switches only the framing.
 
 | | `napi` | `wasm2` | `jsi2` |
 | - | ------ | ------- | ------ |
-| Runs the poll loop | yes, in `runtimes/core` (Rust) | yes, in `@ubjs/core` (TypeScript) | no: the generated code does |
+| Runs the poll loop | in `runtimes/core` (Rust) | in `@ubjs/core` (TypeScript) | in `runtimes/core` (Rust) |
 | `FfiType` comes from | `@ubjs/node` default export | `@ubjs/core` | `@ubjs/core` |
 | Type check on the literal | none | `satisfies ModuleDefinitions` | none |
 | Registered by | `UniffiNativeModule.open(path).register(DEFINITIONS)` in the getter | `registerSync(PLAYER_DEFINITIONS)` from the generated `index.ts` | `globalThis.uniffi.open(path).register(DEFINITIONS)` in the getter |
@@ -292,11 +277,9 @@ The table says what each export looks like. The conformance suite says what a pl
 | 12 | Finalizer frees | Objects freed once by their finalizer, through their free export; an object freed and unregistered is not freed again; a trait object Rust implements, and an object holding a clone of it; a free whose `Drop` calls a foreign object's vtable free, and what that object held; a free while an async call holds a clone | [`r12_finalizers.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r12_finalizers.ts) |
 | 13 | Close | Async only. After `close()` every call rejects with `ChannelClosedError` and none throws; every call in flight is rejected, frees included, and an async one is cancelled in the far end | [`r13_close.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/fixtures/conformance/tests/bindings/r13_close.ts) |
 
-Each case names the profiles it applies to. The `sync` profile is a player called directly, whose functions without `async` must return their value rather than a thenable; the `async` profile is a channel, whose every function returns a Promise. Both run, except on rungs 6, 7 and 11, which are sync only, and rung 13, which is async only. `async-wasm` runs the `async` profile on rungs 1 to 5, 8, 9, 12 and 13, and reports rung 10 not applicable; `async-napi` runs it on rungs 1 to 5, 8 to 10, 12 and 13. napi runs `sync` on every rung but reports rung 13 not applicable. wasm2 does too, and also reports rungs 10 and 11 not applicable, because it has no `threads`. jsi2 runs `sync` on rungs 1 to 7 and 10 to 12, and reports rung 13 not applicable; its rung 8 and 9 cases, rung 10's wake case and rung 12's `r12.free-while-call-in-flight` are `todo`. A channel may transfer an argument buffer, so a caller never reads an argument after the call.
+Each case names the profiles it applies to. The `sync` profile is a player called directly, whose functions without `async` must return their value rather than a thenable; the `async` profile is a channel, whose every function returns a Promise. Both run, except on rungs 6, 7 and 11, which are sync only, and rung 13, which is async only. `async-wasm` runs the `async` profile on rungs 1 to 5, 8, 9, 12 and 13, and reports rung 10 not applicable; `async-napi` runs it on rungs 1 to 5, 8 to 10, 12 and 13. napi runs `sync` on every rung but reports rung 13 not applicable. wasm2 does too, and also reports rungs 10 and 11 not applicable, because it has no `threads`. jsi2 runs `sync` on rungs 1 to 12, and reports rung 13 not applicable. A channel may transfer an argument buffer, so a caller never reads an argument after the call.
 
 Rungs 6, 7 and 11 need traits with sync methods, and the `--async` bindgen that the channels use rejects a sync callback method, so they live in `fixtures/conformance-sync`, which only the sync players build. That crate has no rung 1, so nothing calls its checksums or contract version, and nothing checks it for exports no rung owns.
-
-jsi2's rung 8 and 9 cases, rung 10's wake case, `r10.woken-out-of-order`, and rung 12's `r12.free-while-call-in-flight`, which holds an object across an async call, are `todo`: its table lists each future-starting export as an ordinary function, for its generated code to poll, so it has no async entries until the native async poll loop lands. Rung 10's async-callback cases pass on jsi2, because a sync export starts each one: it spawns a thread that awaits the method itself, so no async entry is involved.
 
 A case marked `leakCheck` runs twice, and its second run must leave both the crate's live allocation count and the player's `$uniffiTrampolineCount()`, where it has one, unchanged. Each crate is its own library with its own count, so each has a canary that leaks on purpose, to prove the check can see: `r02.leak-canary` and `r06.leak-canary`. On the `sync` profile `r02.leak-canary` keeps a returned buffer alive; on a channel the caller only ever holds a copy, so it calls an export that leaks in Rust, as `r06.leak-canary` always does. Rungs 8 and 9 also check the crate's live-futures and live-gates counts, `harness_live_futures` and `harness_live_gates`, inside each case: every async body a case started must have ended, and every gate it made been removed, by the time it ends. The futures count shows a body ran to its end, not that the player freed its future; the leak check sees a missing `rust_future_free`. Rungs 8 to 11 also check `harness_live_threads` inside each case, so every Rust thread a case started has been joined by the time it ends. Rung 12's cases wait for their own finalizers to run before they end, so the leak check's collection finds no free still pending. After an unfiltered run in which no case was todo or not applicable, every export a rung owns must have been called by a passing case.
 

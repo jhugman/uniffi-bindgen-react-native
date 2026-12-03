@@ -89,6 +89,8 @@ pub fn register_hello_world() -> *mut UbrnJsiModule {
         n_callbacks: 0,
         structs: std::ptr::null(),
         n_structs: 0,
+        async_functions: std::ptr::null(),
+        n_async_functions: 0,
     };
     let mut err = [0i8; 256];
     let m = unsafe { ubrn_jsi_register(lib.as_ptr(), &spec, err.as_mut_ptr(), err.len()) };
@@ -199,6 +201,8 @@ pub fn register_callbacks_fixture() -> CallbacksFixture {
         n_callbacks: cb_specs.len(),
         structs: &struct_spec,
         n_structs: 1,
+        async_functions: std::ptr::null(),
+        n_async_functions: 0,
     };
 
     let mut err = [0i8; 256];

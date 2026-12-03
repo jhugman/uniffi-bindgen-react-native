@@ -19,6 +19,24 @@ loudly when it is missing: `pod install` cannot resolve the `UbjsReactNative`
 pod, Gradle cannot find the `:ubjs_react-native` project, and if both are
 bypassed the library throws at import.
 
+### Versions
+
+`@ubjs/react-native` supports React Native releases from the last 12 months:
+**0.83 or later** as of this release, as its peer range says.
+
+Async calls run on a loop inside `@ubjs/react-native`, which queues its work on
+React Native's microtask queue. That needs the new architecture, with the
+microtask queue on, which is the default there.
+
+Without the queue, async calls fail rather than run late. On Hermes, each one
+throws "uniffi: async calls need React Native's microtask queue" and starts
+nothing. On JSC with microtasks off, the player cannot tell, and async calls
+never settle. Sync calls work either way.
+
+Regenerate your bindings and upgrade `@ubjs/react-native` to the same release
+together: bindings generated for this release against an older
+`@ubjs/react-native` throw `IncompatiblePlayer` on the first async call.
+
 ## For library authors
 
 The same toolchain as the `jsi` flavour: rustup, the iOS and Android targets,

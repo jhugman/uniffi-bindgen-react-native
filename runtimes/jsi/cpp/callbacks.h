@@ -34,6 +34,10 @@
 
 namespace jsi = facebook::jsi;
 
+namespace ubrn_futures {
+struct FutureHostState;
+} // namespace ubrn_futures
+
 namespace ubrn_cb {
 
 // Forward declaration: CbUserData holds a back-pointer to the registry.
@@ -218,6 +222,12 @@ struct ModuleCallbackInfo {
     callInvoker = std::move(invoker);
     jsThreadId = thread;
   }
+
+  // The host core drives this module's async calls with, or null when it has
+  // none. Leaked, unlike this info: a late continuation can reach it after
+  // the runtime is gone. Made once the runtime is bound, so it copies a real
+  // invoker and thread id.
+  ubrn_futures::FutureHostState *futureHost = nullptr;
 
   std::map<std::string, CallbackShape> callbacks; // callback name -> shape
   std::map<std::string, StructLayout>

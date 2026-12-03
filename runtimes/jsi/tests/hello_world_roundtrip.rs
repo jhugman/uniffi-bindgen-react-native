@@ -47,6 +47,8 @@ fn add_roundtrip() {
         n_callbacks: 0,
         structs: std::ptr::null(),
         n_structs: 0,
+        async_functions: std::ptr::null(),
+        n_async_functions: 0,
     };
 
     let mut err = [0i8; 256];

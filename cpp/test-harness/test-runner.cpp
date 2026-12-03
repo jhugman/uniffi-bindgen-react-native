@@ -133,9 +133,13 @@ static std::shared_ptr<facebook::jsi::Runtime> createRuntime() {
   auto gcConfig = ::hermes::vm::GCConfig::Builder()
                       .withMaxHeapSize(1u << 30) // 1 GB
                       .build();
+  // A fixture can ask for a runtime without a microtask queue, as an older
+  // React Native host builds, to check what the player does on one.
+  const char *noMicrotasks = std::getenv("UBRN_TEST_RUNNER_NO_MICROTASKS");
+  const bool microtasks = !(noMicrotasks && std::string(noMicrotasks) == "1");
   auto runtimeConfig = ::hermes::vm::RuntimeConfig::Builder()
                            .withIntl(false)
-                           .withMicrotaskQueue(true)
+                           .withMicrotaskQueue(microtasks)
                            .withGCConfig(gcConfig)
                            .build();
   return facebook::hermes::makeHermesRuntime(runtimeConfig);

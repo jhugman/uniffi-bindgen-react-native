@@ -481,6 +481,8 @@ fn register_function_with_reference_struct_arg() {
         n_callbacks: 1,
         structs: &struct_spec,
         n_structs: 1,
+        async_functions: std::ptr::null(),
+        n_async_functions: 0,
     };
 
     let mut err = [0i8; 256];

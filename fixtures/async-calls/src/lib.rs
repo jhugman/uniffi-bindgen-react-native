@@ -11,7 +11,13 @@ mod platform_specific;
 use platform_specific::acquire_with_timeout;
 use ubrn_testing::timer::{TimerFuture, TimerService};
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 /// Sync function.
 #[uniffi::export]
@@ -57,6 +63,32 @@ pub async fn sleep(ms: u16) -> bool {
 #[uniffi::export]
 pub async fn sleep_no_return(ms: u16) {
     TimerFuture::sleep(Duration::from_millis(ms.into())).await;
+}
+
+/// Async function that wakes itself `times` times, from inside its own poll,
+/// before it completes with `times`: a future that yields to let other work
+/// run, and so must not starve the microtasks queued beside it.
+#[uniffi::export]
+pub async fn wake_itself(times: u32) -> u32 {
+    WakeItself { remaining: times }.await;
+    times
+}
+
+struct WakeItself {
+    remaining: u32,
+}
+
+impl Future for WakeItself {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.remaining == 0 {
+            return Poll::Ready(());
+        }
+        self.remaining -= 1;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
 }
 
 // Our error.
