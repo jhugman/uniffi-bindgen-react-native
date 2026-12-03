@@ -4,17 +4,19 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
 // napi against the simple fixture's real uniffi exports, with hand-written
-// definitions: async calls, a struct passed by value, an async foreign trait, and
-// a sync trait method Rust calls from another thread.
+// definitions: a struct passed by value, and a sync trait method Rust calls from
+// another thread inside an async call.
 //
 // A sync trait method called on the JS thread is the conformance suite's rung 6,
 // in fixtures/conformance-sync. The cross-thread test stays here until rung 11
-// covers it.
+// covers it. What an async entry resolves with, and an async trait method Rust
+// awaits, are rung 8, in fixtures/conformance; driving the rust_future_* family
+// by hand, as older bindings did, is rust_future_poll.test.mjs's, against
+// test_lib.
 import { test } from "node:test";
 import assert from "node:assert";
 import lib from "../lib.js";
 const { UniffiNativeModule, FfiType } = lib;
-import { lowerString, liftString } from "./helpers/converters.mjs";
 import { continuationCallback, uniffiRustCallAsync } from "./helpers/async.mjs";
 import { libPath } from "./helpers/lib-path.mjs";
 
@@ -41,56 +43,6 @@ function openAndRegister(
     functions: extraFunctions,
   });
 }
-
-test("fixture: async_add(3, 4) = 7 (async scalar)", async () => {
-  const nm = openAndRegister(
-    {
-      [`uniffi_${CRATE}_fn_func_async_add`]: {
-        args: [FfiType.UInt32, FfiType.UInt32],
-        ret: FfiType.Handle,
-        hasRustCallStatus: true,
-      },
-      [`ffi_${CRATE}_rust_future_poll_u32`]: {
-        args: [
-          FfiType.Handle,
-          FfiType.Callback("rust_future_continuation"),
-          FfiType.UInt64,
-        ],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      [`ffi_${CRATE}_rust_future_complete_u32`]: {
-        args: [FfiType.Handle],
-        ret: FfiType.UInt32,
-        hasRustCallStatus: true,
-      },
-      [`ffi_${CRATE}_rust_future_free_u32`]: {
-        args: [FfiType.Handle],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-    },
-    {
-      rust_future_continuation: {
-        args: [FfiType.UInt64, FfiType.Int8],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-    },
-  );
-
-  const result = await uniffiRustCallAsync(nm, {
-    rustFutureFunc: () => {
-      const status = { code: 0 };
-      return nm[`uniffi_${CRATE}_fn_func_async_add`](3, 4, status);
-    },
-    pollFunc: `ffi_${CRATE}_rust_future_poll_u32`,
-    completeFunc: `ffi_${CRATE}_rust_future_complete_u32`,
-    freeFunc: `ffi_${CRATE}_rust_future_free_u32`,
-  });
-
-  assert.strictEqual(result, 7);
-});
 
 // Calculator VTable registration definitions.
 //
@@ -205,60 +157,6 @@ test("fixture: Calculator.add from background thread (async + cross-thread VTabl
   assert.strictEqual(result, 7);
 });
 
-test('fixture: async_greet("World") = "Hello, World!" (async string)', async () => {
-  const nm = openAndRegister(
-    {
-      [`uniffi_${CRATE}_fn_func_async_greet`]: {
-        args: [FfiType.RustBuffer],
-        ret: FfiType.Handle,
-        hasRustCallStatus: true,
-      },
-      [`ffi_${CRATE}_rust_future_poll_rust_buffer`]: {
-        args: [
-          FfiType.Handle,
-          FfiType.Callback("rust_future_continuation"),
-          FfiType.UInt64,
-        ],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      [`ffi_${CRATE}_rust_future_complete_rust_buffer`]: {
-        args: [FfiType.Handle],
-        ret: FfiType.RustBuffer,
-        hasRustCallStatus: true,
-      },
-      [`ffi_${CRATE}_rust_future_free_rust_buffer`]: {
-        args: [FfiType.Handle],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-    },
-    {
-      rust_future_continuation: {
-        args: [FfiType.UInt64, FfiType.Int8],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-    },
-  );
-
-  const result = await uniffiRustCallAsync(nm, {
-    rustFutureFunc: () => {
-      const status = { code: 0 };
-      return nm[`uniffi_${CRATE}_fn_func_async_greet`](
-        lowerString("World"),
-        status,
-      );
-    },
-    pollFunc: `ffi_${CRATE}_rust_future_poll_rust_buffer`,
-    completeFunc: `ffi_${CRATE}_rust_future_complete_rust_buffer`,
-    freeFunc: `ffi_${CRATE}_rust_future_free_rust_buffer`,
-    liftFunc: liftString,
-  });
-
-  assert.strictEqual(result, "Hello, World!");
-});
-
 test("fixture: register with struct-by-value does not crash", () => {
   const mod = UniffiNativeModule.open(LIB_PATH);
   assert.doesNotThrow(() => {
@@ -280,146 +178,4 @@ test("fixture: register with struct-by-value does not crash", () => {
       },
     });
   });
-});
-
-test("fixture: AsyncFetcher.fetch (async foreign trait)", async () => {
-  const nm = openAndRegister(
-    {
-      [`uniffi_${CRATE}_fn_init_callback_vtable_asyncfetcher`]: {
-        args: [FfiType.Reference(FfiType.Struct("VTable_AsyncFetcher"))],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      [`uniffi_${CRATE}_fn_func_use_async_fetcher`]: {
-        args: [FfiType.Handle, FfiType.RustBuffer],
-        ret: FfiType.Handle,
-        hasRustCallStatus: true,
-      },
-      [`ffi_${CRATE}_rust_future_poll_rust_buffer`]: {
-        args: [
-          FfiType.Handle,
-          FfiType.Callback("rust_future_continuation"),
-          FfiType.UInt64,
-        ],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      [`ffi_${CRATE}_rust_future_complete_rust_buffer`]: {
-        args: [FfiType.Handle],
-        ret: FfiType.RustBuffer,
-        hasRustCallStatus: true,
-      },
-      [`ffi_${CRATE}_rust_future_free_rust_buffer`]: {
-        args: [FfiType.Handle],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-    },
-    {
-      rust_future_continuation: {
-        args: [FfiType.UInt64, FfiType.Int8],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      callback_asyncfetcher_free: {
-        args: [FfiType.UInt64],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      callback_asyncfetcher_clone: {
-        args: [FfiType.UInt64],
-        ret: FfiType.UInt64,
-        hasRustCallStatus: false,
-      },
-      callback_asyncfetcher_fetch: {
-        args: [
-          FfiType.UInt64,
-          FfiType.RustBuffer,
-          FfiType.Callback("ForeignFutureCompleteRustBuffer"),
-          FfiType.UInt64,
-          FfiType.MutReference(
-            FfiType.Struct("ForeignFutureDroppedCallbackStruct"),
-          ),
-        ],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      ForeignFutureCompleteRustBuffer: {
-        args: [FfiType.UInt64, FfiType.Struct("ForeignFutureResultRustBuffer")],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-      ForeignFutureDroppedCallback: {
-        args: [FfiType.UInt64],
-        ret: FfiType.Void,
-        hasRustCallStatus: false,
-      },
-    },
-    {
-      VTable_AsyncFetcher: [
-        {
-          name: "uniffi_free",
-          type: FfiType.Callback("callback_asyncfetcher_free"),
-        },
-        {
-          name: "uniffi_clone",
-          type: FfiType.Callback("callback_asyncfetcher_clone"),
-        },
-        {
-          name: "fetch",
-          type: FfiType.Callback("callback_asyncfetcher_fetch"),
-        },
-      ],
-      ForeignFutureResultRustBuffer: [
-        { name: "returnValue", type: FfiType.RustBuffer },
-        { name: "callStatus", type: FfiType.Struct("RustCallStatus") },
-      ],
-      RustCallStatus: [
-        { name: "code", type: FfiType.Int8 },
-        { name: "errorBuf", type: FfiType.RustBuffer },
-      ],
-      ForeignFutureDroppedCallbackStruct: [
-        { name: "callbackData", type: FfiType.UInt64 },
-        {
-          name: "callback",
-          type: FfiType.Callback("ForeignFutureDroppedCallback"),
-        },
-      ],
-    },
-  );
-
-  // Register the AsyncFetcher VTable
-  nm[`uniffi_${CRATE}_fn_init_callback_vtable_asyncfetcher`]({
-    uniffi_free: (handle) => {},
-    uniffi_clone: (handle) => handle,
-    fetch: (handle, inputBuf, completeCb, completeCbData, outDroppedCb) => {
-      // Implement the async fetch: prepend "fetched: " to the input string
-      const input = liftString(inputBuf);
-      const result = `fetched: ${input}`;
-
-      // Call the completion callback with the result
-      completeCb(completeCbData, {
-        returnValue: lowerString(result),
-        callStatus: { code: 0, errorBuf: new Uint8Array(0) },
-      });
-    },
-  });
-
-  // Call use_async_fetcher — this is an async function, so poll it
-  const result = await uniffiRustCallAsync(nm, {
-    rustFutureFunc: () => {
-      const status = { code: 0 };
-      return nm[`uniffi_${CRATE}_fn_func_use_async_fetcher`](
-        1n,
-        lowerString("hello"),
-        status,
-      );
-    },
-    pollFunc: `ffi_${CRATE}_rust_future_poll_rust_buffer`,
-    completeFunc: `ffi_${CRATE}_rust_future_complete_rust_buffer`,
-    freeFunc: `ffi_${CRATE}_rust_future_free_rust_buffer`,
-    liftFunc: liftString,
-  });
-
-  assert.strictEqual(result, "fetched: hello");
 });

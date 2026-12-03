@@ -229,6 +229,41 @@ A sync callback may call back into Rust before it returns. `t.call` returns a Pr
 
 Rung 7 calls back into the very export that is waiting. A player that keeps per-export state across a call, such as a status slot, then has two calls sharing it. wasm2 did: its dispatchers reserve scratch per export at registration, so the inner call's error overwrote the outer call's status. A nested call there now saves the scratch on entry and restores it on exit.
 
+## Async entries
+
+From rung 8 on, an entry may start a future. Its `functions` entry has an `async` field, and its function takes `(...args, status, signal)` and returns a Promise of the completed value; see [`functions`](player-definitions.md#functions). The player runs the future's poll loop, and has written the status by the time the Promise settles. It must also have consumed its arguments by the time the function returns, but no case can observe that: a view from `rustbuffer_alloc` stays valid until the call that consumes it, so a player that lowers on the first poll reads the same bytes.
+
+A case calls an entry in one of two ways. Both work on either profile:
+
+- **`t.startAsync(name, args, signal?)`** returns `{ result, status }` at once, so a case can hold calls in flight.
+- **`t.callAsync(name, args, signal?)`** awaits the same, and returns `{ value, status }`.
+
+`t.call` is not for async entries. On the `sync` profile it would start the future and then throw, because the result is a thenable, so the future would run with nobody awaiting it.
+
+When the status is not 0, the value is unspecified: napi resolves with the FFI default, and wasm2 and the channels with `undefined`. A case pins the code and `errorBuf`, never the value.
+
+An abort resolves the entry with status 3, and its `errorBuf` may be absent or empty. The `AbortError` that generated code throws is `@ubjs/core`'s, raised by the caller, not by the player.
+
+The crate's gates hold a future parked without threads, which wasm2 lacks. `harness_gate_new()` returns a closed gate's id, an export such as `r09_parked(gate)` awaits it, and `harness_gate_open(gate)` opens it. `harness_live_futures()` counts the async export bodies not yet dropped, and `harness_live_gates()` the gates not yet removed. Each rung 8 and 9 case checks that both end where they started.
+
+A case that aborts a parked future first waits, with `waitUntil`, until `harness_live_futures` shows it parked. A future cancelled before its first poll never runs its body, and under the native async poll loop that first poll is a microtask, so an abort straight after the call may land before the body has reached its gate. `harness_gate_open` removes a gate nobody waits on, so a case that aborts straight after, as `r09.abort-one-of-two` does, still leaves no gate behind.
+
+## Async callbacks
+
+An async trait method is a callback entry with `outReturn` set and no status. Its function receives the lifted arguments, the object's handle first, and then two more: `complete`, the completion callback, and `callbackData`, a pointer that arrives as a `bigint`. It returns at once, with the dropped-callback struct `{ handle, free }`, which the player writes through the out-pointer.
+
+Later, the method calls `complete(callbackData, { return_value, call_status })`:
+
+- on success, `call_status` is `{ code: 0 }`, beside the value;
+- on failure, it is `{ code, errorBuf }`, beside generated code's default: `0`, `BigInt(0)`, `0.0` or `new Uint8Array(0)`;
+- a void method's struct has no `return_value` at all.
+
+A `RustBuffer` value or `errorBuf` comes from `rustbuffer_alloc`, as generated code's lowering does.
+
+Rust calls `free(handle)` once, when it drops the future, whether it was completed or not. Generated code shares one `uniffiForeignFutureFree` across every trait, and a player caches its trampolines or table slots by function identity, so a fresh `free` per future would grow that cache for good. Every future must also be completed, exactly once: until it is, Rust waits, and uniffi's oneshot channel leaks. A completion after Rust freed the future must carry no `RustBuffer`, because uniffi drops it unread and leaks what it holds.
+
+`AsyncMethods`, in `typescript/testing/conformance-support.ts`, is the plumbing one async trait needs. `method(name, defaultValue)` makes a vtable method that mints a future handle, returns it with the shared `free`, and puts the call in an inbox, `calls`. The case takes each call from there and settles it with `futureOk(value)` or `futureFail(code, errorBuf, defaultValue)`. `frees` records the handles Rust freed, and `unsettled()` counts the calls not yet settled, which each case checks is 0 at its end.
+
 ## Reaching the suite from a channel
 
 A channel is a sender, which a caller uses as if it were the player, and a receiver, which runs a real player at the other end of a port. Its host has the `async` profile. `crates/ubrn_fixture_testing/src/async_wasm.rs` writes both channel hosts through `channel_host(flavour, capabilities, fresh, filter)`; `async_napi.rs` is the second caller.
@@ -259,7 +294,7 @@ Rust calls a callback synchronously, and a port can only answer later. The recei
 
 - **It forwards a callback that returns nothing and takes no status**, such as a free: it posts the call to the caller and returns at once.
 - **It answers clone itself.** It keeps the reference count and forwards only a handle's last free. So on a channel, rung 5 expects clone to return the handle it was given.
-- **It answers an async method's out-return struct at once**, with a local handle, and the caller's reply settles it later. No rung covers that path yet.
+- **It answers an async method's out-return struct at once**, with a local handle, and the caller's reply settles it later. Rung 8's async callbacks cover that path, and rung 9 covers a free that reaches the receiver before the reply.
 - **It fails any other sync callback that takes a status**, with status 2, rather than throwing through the player.
 
 No uniffi shape reaches what is left. Generated `--async` code has no sync methods, so only a hand-written table reaches the refusal, and the suite has no case for it.
@@ -270,6 +305,7 @@ The ladder is the guide; the fixtures are the gate. Add the flavour to each fixt
 
 The ladder cannot promise that every fixture then passes. Fixtures also reach surface outside the table, and these gate it:
 
+- **jsi2's async calls.** Its rung 8 and 9 cases are `todo` until the native async poll loop lands, so until then its async entries and async callbacks are covered by the `jsi2::` fixtures alone.
 - **Several namespaces on one library.** The conformance crate has one namespace. `fixtures/ext-types` has four, and runs on every flavour.
 - **jsi2's string helpers.** `runtimes/jsi/cpp/shim.cpp` installs `ubrn_uniffi_internal_fn_func_ffi__string_*`, which jsi2's generated code calls to convert strings. Every fixture with a string in its API gates them on Jsi2.
 - **jsi2's finalization registry.** `globalThis.uniffi.createFinalizationRegistry` is gated by `fixtures/coverall/tests/bindings/test_jsi2_finalization_registry.ts`.

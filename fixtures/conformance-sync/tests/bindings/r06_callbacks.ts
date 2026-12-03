@@ -12,6 +12,7 @@ import { defineCase, runRung } from "@/conformance";
 import type { CaseContext, CallStatus } from "@/conformance";
 import { host } from "@/generated/conformance-host";
 import {
+  allocated,
   BIG,
   deserializeBytes,
   fail,
@@ -25,6 +26,7 @@ import {
   liftR06Error,
   ok,
   same,
+  sameList,
   serializeBytes,
   utf8,
 } from "./support";
@@ -48,9 +50,7 @@ const clones: bigint[] = [];
 
 // A RustBuffer a method hands Rust, which Rust frees.
 function buffer(bytes: Uint8Array): Uint8Array {
-  const view = current.alloc(bytes.byteLength);
-  view.set(bytes);
-  return view;
+  return allocated(current, bytes);
 }
 
 function pattern(n: number): Uint8Array {
@@ -171,19 +171,6 @@ async function okVia<T>(
   const { value, status } = await viaMethod<T>(t, name, ...args);
   same(t, status.code, 0, `${name}: status`);
   return value;
-}
-
-function sameList(
-  t: CaseContext,
-  actual: ArrayLike<unknown> | undefined,
-  expected: ArrayLike<unknown>,
-  what: string,
-) {
-  const a = actual || [];
-  same(t, a.length, expected.length, `${what}: length`);
-  for (let i = 0; i < expected.length; i++) {
-    same(t, a[i], expected[i], `${what}[${i}]`);
-  }
 }
 
 defineCase({

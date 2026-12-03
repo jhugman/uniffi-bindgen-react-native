@@ -11,6 +11,7 @@ import { defineCase, runRung } from "@/conformance";
 import type { CaseContext, CallStatus } from "@/conformance";
 import { host } from "@/generated/conformance-host";
 import {
+  allocated,
   fail,
   fn,
   guard,
@@ -42,9 +43,7 @@ const errors: unknown[] = [];
 const clones: bigint[] = [];
 
 function buffer(bytes: Uint8Array): Uint8Array {
-  const view = current.alloc(bytes.byteLength);
-  view.set(bytes);
-  return view;
+  return allocated(current, bytes);
 }
 
 const vtable = {

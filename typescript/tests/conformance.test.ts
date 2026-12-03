@@ -6,6 +6,11 @@
 import type { RegisteredPlayer } from "../src/player";
 import { asyncTest } from "../testing/asserts";
 import {
+  AsyncMethods,
+  type FutureResult,
+  futureOk,
+} from "../testing/conformance-support";
+import {
   type Case,
   type CaseResult,
   type ConformanceHost,
@@ -222,7 +227,8 @@ asyncTest(
     );
     t.assertEqual(
       resultOf(report, "r01.thenable").detail,
-      `sync function ${PREFIX}r01_promises returned a thenable`,
+      `sync function ${PREFIX}r01_promises returned a thenable ` +
+        "(an async entry needs callAsync)",
     );
     t.end();
   },
@@ -578,3 +584,43 @@ asyncTest("a close that throws or rejects is a problem", async (t) => {
   }
   t.end();
 });
+
+type Completed = { data: unknown; result: FutureResult };
+
+function asyncMethods(): { m: AsyncMethods; completed: Completed[] } {
+  const m = new AsyncMethods(() => ({
+    alloc: (n: number) => new Uint8Array(n),
+  }));
+  return { m, completed: [] };
+}
+
+// These are rungs 8–10's own checks, made inside AsyncMethods: a player that
+// broke one would pass if AsyncMethods stopped recording it.
+asyncTest(
+  "AsyncMethods records a second settle, a non-bigint callbackData and a free of a dead future",
+  async (t) => {
+    const { m, completed } = asyncMethods();
+    const complete = (data: unknown, result: FutureResult) =>
+      completed.push({ data, result });
+    const call = m.method("m", 0);
+    const first = call(BigInt(1), 7, complete, BigInt(9));
+    t.assertEqual(m.thrown.length, 0);
+
+    const one = await m.calls.next();
+    one.settle(futureOk(7));
+    one.settle(futureOk(7));
+    t.assertEqual(completed.length, 1, "a second settle completes");
+    t.assertEqual(m.thrown.length, 1);
+
+    // callbackData is a Rust pointer, and must arrive as a bigint.
+    call(BigInt(1), 1, complete, 9);
+    t.assertEqual(m.thrown.length, 2);
+    (await m.calls.next()).settle(futureOk(1));
+
+    m.free(first.handle);
+    t.assertEqual(m.thrown.length, 2);
+    m.free(first.handle);
+    t.assertEqual(m.thrown.length, 3, "a free of a dead future");
+    t.end();
+  },
+);

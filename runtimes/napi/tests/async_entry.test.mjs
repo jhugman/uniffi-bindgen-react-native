@@ -5,8 +5,14 @@
  */
 // The async entries lib.js composes: `(...args, status, signal) => Promise` per async function.
 //
+// What an async entry resolves with (a value, a RustBuffer result, an error's status and
+// buffer) is the conformance suite's rung 8, and an abort is its rung 9, both in
+// fixtures/conformance, which runs on every player. What stays here: futures woken from
+// another thread, until rung 10 covers them; two registrations of one native library, which
+// the suite never makes; and lib.js's own packaging.
+//
 // This file imports @ubjs/core's ESM build, and lib.js requires its CJS build, so the resolver
-// counts below read a map the two copies share.
+// count below reads a map the two copies share.
 import { test } from "node:test";
 import assert from "node:assert";
 import { createRequire } from "node:module";
@@ -25,36 +31,6 @@ const nm = register();
 const liveFutures = () => nm.uniffi_test_live_future_count({ code: 0 });
 const liveBuffers = () => nm.uniffi_test_live_buffer_count({ code: 0 });
 
-test("an async entry resolves with the completed value", async () => {
-  const status = { code: 0 };
-  assert.strictEqual(
-    await nm.uniffi_test_fn_future_u32(7, status, undefined),
-    7,
-  );
-  assert.strictEqual(status.code, 0);
-  assert.strictEqual(liveFutures(), 0);
-});
-
-test("an entry has started its future before it returns, and an abort cancels it", async () => {
-  const futuresBefore = liveFutures();
-  const resolversBefore = uniffiRustFutureHandleCount();
-  const status = { code: 0 };
-  const c = new AbortController();
-  const p = nm.uniffi_test_fn_future_parked(status, c.signal);
-  // Read now, assert after the abort: a failed assertion must not leave the future parked.
-  const started = liveFutures();
-  // The entry's first poll inserted a resolver through lib.js's copy of @ubjs/core.
-  const resolvers = uniffiRustFutureHandleCount();
-  c.abort();
-  await p;
-  assert.strictEqual(started, futuresBefore + 1);
-  assert.strictEqual(resolvers, resolversBefore + 1);
-  assert.strictEqual(status.code, 3);
-  assert.strictEqual(liveFutures(), futuresBefore);
-  assert.strictEqual(uniffiRustFutureHandleCount(), resolversBefore);
-  assert.strictEqual(liveFutures(), 0);
-});
-
 test("an entry woken from another thread resolves", async () => {
   const status = { code: 0 };
   assert.strictEqual(
@@ -65,53 +41,17 @@ test("an entry woken from another thread resolves", async () => {
   assert.strictEqual(liveFutures(), 0);
 });
 
-test("a RustBuffer result is a JS-owned copy", async () => {
-  const before = liveBuffers();
-  const status = { code: 0 };
-  const v = await nm.uniffi_test_fn_future_buffer(64, status, undefined);
-  assert.strictEqual(status.code, 0);
-  assert.strictEqual(liveBuffers(), before);
-  nm.rustbuffer_free(v);
-  assert.strictEqual(liveBuffers(), before);
-  assert.strictEqual(v.byteLength, 64);
-  assert.strictEqual(v[63], 63);
-  assert.strictEqual(liveFutures(), 0);
-});
-
-test("an errored future resolves with CALL_ERROR and frees its error buffer", async () => {
-  const before = liveBuffers();
-  const status = { code: 0 };
-  await nm.uniffi_test_fn_future_error(status, undefined);
-  assert.strictEqual(status.code, 1);
-  assert.deepStrictEqual([...status.errorBuf], [1, 2, 3]);
-  assert.strictEqual(liveBuffers(), before);
-  assert.strictEqual(liveFutures(), 0);
-});
-
-test("many awaits leave nothing allocated", async () => {
-  await nm.uniffi_test_fn_future_u32(0, { code: 0 }, undefined);
+test("many cross-thread awaits leave nothing allocated", async () => {
+  await nm.uniffi_test_fn_future_from_thread(0, 0, { code: 0 }, undefined);
   const t0 = nm.$uniffiTrampolineCount();
   const before = liveBuffers();
   for (let i = 0; i < 100; i++) {
     const status = { code: 0 };
     assert.strictEqual(
-      await nm.uniffi_test_fn_future_u32(i, status, undefined),
-      i,
-    );
-    const v = await nm.uniffi_test_fn_future_buffer(64, status, undefined);
-    assert.strictEqual(v[63], 63);
-    await nm.uniffi_test_fn_future_error(status, undefined);
-    assert.strictEqual(status.code, 1);
-    status.code = 0;
-    assert.strictEqual(
       await nm.uniffi_test_fn_future_from_thread(i, 0, status, undefined),
       i,
     );
-    const c = new AbortController();
-    const parked = nm.uniffi_test_fn_future_parked(status, c.signal);
-    c.abort();
-    await parked;
-    assert.strictEqual(status.code, 3);
+    assert.strictEqual(status.code, 0);
   }
   assert.strictEqual(liveBuffers(), before);
   assert.strictEqual(liveFutures(), 0);

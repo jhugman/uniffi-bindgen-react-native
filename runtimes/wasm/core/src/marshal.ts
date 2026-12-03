@@ -215,6 +215,17 @@ function shapeFor(type: FfiTypeDesc): ScalarShape {
         read: (m, p) => m.readU8(p),
         write: (m, p, v) => m.writeU8(p, v),
       };
+    // An async callback returning `u16` or `i16` completes with a
+    // `ForeignFutureResultU16`/`I16`, and `registerSync` compiles every
+    // struct up front, so without this the whole crate fails to register.
+    case "UInt16":
+    case "Int16":
+      return {
+        size: 2,
+        align: 2,
+        read: (m, p) => m.readU16(p),
+        write: (m, p, v) => m.writeU16(p, v),
+      };
     case "UInt32":
     case "Int32":
     case "VoidPointer":

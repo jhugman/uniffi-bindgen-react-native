@@ -6,7 +6,8 @@
 
 //! The player conformance suite's Rust side. Each module holds the exports
 //! one rung's script calls, named `r<NN>_…` so the runner can tell which rung
-//! owns them; `harness` holds the leak counter every rung shares.
+//! owns them; `harness` holds what the rungs share: the leak counter, and the
+//! live-futures count and gates of the async rungs.
 
 #[cfg(target_arch = "wasm32")]
 extern crate uniffi_runtime_wasm as _;
@@ -19,3 +20,5 @@ mod r02;
 mod r03;
 mod r04;
 mod r05;
+mod r08;
+mod r09;

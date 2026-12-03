@@ -10,7 +10,7 @@
 // answers clone itself, forwarding only a handle's last free.
 import { defineCase, runRung } from "@/conformance";
 import type { CaseContext } from "@/conformance";
-import { Handles, guard, same } from "@/conformance-support";
+import { Handles, guard, same, sameList } from "@/conformance-support";
 import { host } from "@/generated/conformance-host";
 import { cloneFn, fn, freeFn, initVtableFn, LEAK_COUNTER } from "./support";
 import { TODO } from "./todo";
@@ -87,18 +87,6 @@ async function begin(t: CaseContext, ...traits: string[]): Promise<() => void> {
     same(t, probes.size(), probeSize, "probe handles still held");
     same(t, thrown.length, 0, "callbacks that threw");
   };
-}
-
-function sameList(
-  t: CaseContext,
-  actual: bigint[],
-  expected: bigint[],
-  what: string,
-) {
-  same(t, actual.length, expected.length, `${what}: length`);
-  for (let i = 0; i < expected.length; i++) {
-    same(t, actual[i], expected[i], `${what}[${i}]`);
-  }
 }
 
 defineCase({

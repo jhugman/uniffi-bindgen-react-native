@@ -3,12 +3,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
+// wasm2's async entries against a synthetic future host: where polling runs,
+// how the table's future exports are specialised, and the copy of a RustBuffer
+// result. What an async entry resolves with, its status, and that its future
+// is freed are the conformance suite's rung 8, and an abort is its rung 9, in
+// fixtures/conformance.
 import { beforeEach, test } from "node:test";
 import assert from "node:assert";
-import {
-  uniffiRustFutureHandleCount,
-  type ModuleDefinitions,
-} from "@ubjs/core";
+import type { ModuleDefinitions } from "@ubjs/core";
 import { FfiType } from "../src/ffi-type.js";
 import {
   UniffiNativeModule,
@@ -148,18 +150,14 @@ beforeEach(async () => {
   nm = mod.registerSync(defs);
 });
 
-test("an async entry polls to READY on microtasks and resolves with complete's value; nothing is left behind", async () => {
+test("an async entry polls to READY on microtasks", async () => {
   // the table carries no continuation callback: the player supplies the shape
   let macrotaskRan = false;
   setTimeout(() => {
     macrotaskRan = true;
   }, 0);
-  const status = { code: 0 };
-  assert.strictEqual(await nm.start(2, status, undefined), 42);
-  assert.strictEqual(status.code, 0);
+  await nm.start(2, { code: 0 }, undefined);
   assert.strictEqual(macrotaskRan, false);
-  assert.strictEqual((mod.exports.freed as () => number)(), 1);
-  assert.strictEqual(uniffiRustFutureHandleCount(), 0);
 });
 
 test("a continuation shape in the table does not displace the player's own", async () => {
@@ -175,18 +173,6 @@ test("a continuation shape in the table does not displace the player's own", asy
     },
   });
   assert.strictEqual(await own.start(2, { code: 0 }, undefined), 42);
-});
-
-test("an abort through the signal cancels the future and complete reports CALL_CANCELLED", async () => {
-  const controller = new AbortController();
-  const status = { code: 0 };
-  const p = nm.start(1000, status, controller.signal);
-  controller.abort();
-  // A failed call carries no value, as with a synchronous call's error path.
-  assert.strictEqual(await p, undefined);
-  assert.strictEqual(status.code, 3);
-  assert.strictEqual((mod.exports.freed as () => number)(), 1);
-  assert.strictEqual(uniffiRustFutureHandleCount(), 0);
 });
 
 test("async functions sharing future exports specialize each of them once", async () => {
