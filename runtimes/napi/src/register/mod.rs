@@ -8,7 +8,6 @@
 
 mod spec_from_js;
 
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::Path;
 use std::rc::Rc;
@@ -18,8 +17,9 @@ use napi::bindgen_prelude::*;
 use napi::{JsFunction, JsObject, JsUnknown, Result};
 
 use crate::buffers::{self, BufferViews};
-use crate::call::call_ffi_function;
+use crate::call::{call_async_entry, call_ffi_function};
 use crate::core_err;
+use crate::future_host::{self, FutureHostState};
 use crate::napi_utils::CapacitySymbol;
 use uniffi_runtime_core::{FfiTypeDesc, Module};
 
@@ -47,14 +47,15 @@ pub(crate) struct Registration {
 
 /// Build a JS object whose methods call into the native library described by `definitions`.
 ///
-/// Each `async:` def's poll, cancel, complete and free exports are on it too, under their
-/// own names, whether or not the table lists them.
+/// A function with an `async:` def becomes an entry that returns a Promise. Its poll, cancel,
+/// complete and free exports are on the object only if the table lists them, since the entry
+/// drives the future without them.
 pub fn register(
     env: Env,
     library_path: &str,
     definitions: JsObject,
 ) -> Result<(JsObject, Arc<Module>)> {
-    let (spec, async_defs) = spec_from_js::parse_module_spec(&definitions)?;
+    let spec = spec_from_js::parse_module_spec(&definitions)?;
 
     extern "C" fn noop_abort(_: *const c_void) {}
     let module = Module::new(Path::new(library_path), spec, noop_abort, std::ptr::null())
@@ -77,16 +78,13 @@ pub fn register(
         buffer_views: unsafe { BufferViews::probe(env.raw())? },
     });
 
-    // An async entry resolves with a JS-owned value, so a `complete` always copies.
-    let completes: HashSet<&str> = async_defs.iter().map(|d| d.complete.as_str()).collect();
-    let ret_views_for = |name: &str| {
-        if completes.contains(name) {
-            BufferViews::Copy
-        } else {
-            registration.buffer_views
-        }
+    // One host for all of this registration's calls, made only when there are async
+    // functions, because it is leaked.
+    let host = if module.async_functions().is_empty() {
+        None
+    } else {
+        Some(future_host::create(&env)?)
     };
-    let mut built = HashSet::new();
 
     let names = functions.get_property_names()?;
     let len = names.get_array_length()?;
@@ -96,16 +94,8 @@ pub fn register(
             .into_utf8()?
             .as_str()?
             .to_owned();
-        let js_func = build_function(&env, &module, &registration, &name, ret_views_for(&name))?;
+        let js_func = build_function(&env, &module, &registration, &name, host)?;
         result.set_named_property(&name, js_func)?;
-        built.insert(name);
-    }
-
-    for name in async_defs.iter().flat_map(|d| d.exports()) {
-        if built.insert(name.to_owned()) {
-            let js_func = build_function(&env, &module, &registration, name, ret_views_for(name))?;
-            result.set_named_property(name, js_func)?;
-        }
     }
 
     // `rustbuffer_alloc(n)` and `rustbuffer_free(view)` let JS allocate buffers that the
@@ -170,21 +160,51 @@ pub fn register(
     })?;
     result.set_named_property("$uniffiTrampolineCount", count_fn)?;
 
+    // A diagnostic: calls the native poll loop has taken and not yet settled. The loop keeps
+    // no JS state, so this is the only way to see a call left in flight.
+    let in_flight_module = Arc::clone(&module);
+    let in_flight_fn = env.create_function_from_closure("$uniffiFuturesInFlight", move |ctx| {
+        ctx.env
+            .create_int64(in_flight_module.futures_in_flight() as i64)
+    })?;
+    result.set_named_property("$uniffiFuturesInFlight", in_flight_fn)?;
+
     Ok((result, module))
 }
 
-/// A JS function calling the export `name`, handing a `RustBuffer` return off by `ret_views`.
+/// A JS function calling the export `name`: an async entry if `name` has an async def,
+/// driven on `host`, and a plain call otherwise.
 fn build_function(
     env: &Env,
     module: &Arc<Module>,
     registration: &Arc<Registration>,
     name: &str,
-    ret_views: BufferViews,
+    host: Option<&'static FutureHostState>,
 ) -> Result<JsFunction> {
     let func_def = module
         .function_def(name)
         .ok_or_else(|| napi::Error::from_reason(format!("Function not found in module: {name}")))?;
     let arg_types: Rc<Vec<FfiTypeDesc>> = Rc::new(func_def.args.clone());
+    // `host` is made whenever there is an async def, so the `zip` only fails to pair them
+    // for a plain function.
+    if let Some((def, host)) = module.async_function_def(name).zip(host) {
+        let ret_desc = def.ret.clone();
+        let fn_name = name.to_owned();
+        let module = Arc::clone(module);
+        let registration = Arc::clone(registration);
+        return env.create_function_from_closure(name, move |ctx| {
+            call_async_entry(
+                ctx.env,
+                &ctx,
+                &fn_name,
+                &module,
+                &arg_types,
+                &ret_desc,
+                &registration,
+                host,
+            )
+        });
+    }
     let has_rust_call_status = func_def.has_rust_call_status;
     // Resolved here rather than per call: the return width never changes,
     // and looking it up in the closure would re-hash the function name on
@@ -208,7 +228,6 @@ fn build_function(
             ret_size,
             has_rust_call_status,
             &registration,
-            &ret_views,
         )
     })
 }

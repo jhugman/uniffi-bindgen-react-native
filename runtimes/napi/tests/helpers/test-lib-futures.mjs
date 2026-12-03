@@ -40,6 +40,7 @@ const STARTS = {
   uniffi_test_fn_future_from_thread: [UInt32, UInt32],
   uniffi_test_fn_future_parked: [],
   uniffi_test_fn_future_wake_under_lock: [],
+  uniffi_test_fn_future_yield: [UInt32],
 };
 
 const PROBES = {

@@ -43,7 +43,7 @@ export declare class UniffiNativeModule {
   register(definitions: RegisterDefinitions): NativeModuleInterface;
   /**
    * Drains in-flight calls and aborts callbacks. `{ force: true }` also
-   * `dlclose`s the library. An async call still in flight stays pending.
+   * `dlclose`s the library. An async call still in flight rejects.
    */
   unload(options?: { force?: boolean } | null): void;
 }

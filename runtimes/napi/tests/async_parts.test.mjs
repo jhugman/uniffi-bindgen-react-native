@@ -3,15 +3,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
-// The future exports the native `register` adds for each function with an `async:` def.
+// What the native `register` makes of a function with an `async:` def: an entry whose results
+// are JS-owned, and no future exports beyond those the table lists.
 //
-// This imports index.js, not lib.js, so `register` is the native one: lib.js composes these
-// parts into one entry per async function.
+// This imports index.js, not lib.js, to show the entry needs nothing lib.js adds.
 //
-// These are registration's internals: the exports `register` adds, a hand-written table and
-// its errors, and an async result passed back as an argument, which generated code never
-// does. What an async entry resolves with, an empty RustBuffer included, is the conformance
-// suite's rung 8, in fixtures/conformance.
+// These are registration's internals: a hand-written table and its errors, and an async result
+// passed back as an argument, which generated code never does. What an async entry resolves
+// with, an empty RustBuffer included, is the conformance suite's rung 8, in fixtures/conformance.
 import { test } from "node:test";
 import assert from "node:assert";
 import native from "../index.js";
@@ -25,7 +24,6 @@ import {
   CONTINUATION,
   FREE,
   POLL,
-  pollToReady,
 } from "./helpers/test-lib-futures.mjs";
 
 const LIB = libPath("uniffi_napi_test_lib");
@@ -37,38 +35,22 @@ const nm = register(asyncDefinitions());
 const liveFutures = () => nm.uniffi_test_live_future_count({ code: 0 });
 const liveBuffers = () => nm.uniffi_test_live_buffer_count({ code: 0 });
 
-async function completeU32(module, future) {
-  await pollToReady(module, future);
+async function buffer(module, len) {
   const status = { code: 0 };
-  const value = module[COMPLETE_U32](future, status);
-  module[FREE](future);
-  return { value, status };
-}
-
-async function completeBuffer(future) {
-  await pollToReady(nm, future);
-  const status = { code: 0 };
-  const view = nm[COMPLETE_RUST_BUFFER](future, status);
-  nm[FREE](future);
+  const view = await module.uniffi_test_fn_future_buffer(len, status, undefined);
   assert.strictEqual(status.code, 0);
   return view;
 }
 
-test("register exposes each async function's future exports under their own names", async () => {
-  for (const name of [POLL, CANCEL, FREE, COMPLETE_U32, COMPLETE_RUST_BUFFER]) {
-    assert.strictEqual(typeof nm[name], "function", name);
+test("future exports the table does not list stay off the module object", () => {
+  for (const name of [POLL, CANCEL, COMPLETE_U32, FREE]) {
+    assert.strictEqual(nm[name], undefined, name);
   }
-  const f = nm.uniffi_test_fn_future_u32(7);
-  assert.strictEqual(typeof f, "bigint");
-  const { value, status } = await completeU32(nm, f);
-  assert.strictEqual(value, 7);
-  assert.strictEqual(status.code, 0);
-  assert.strictEqual(liveFutures(), 0);
 });
 
 test("complete hands back a RustBuffer result as a copy, freeing the Rust side at once", async () => {
   const before = liveBuffers();
-  const v = await completeBuffer(nm.uniffi_test_fn_future_buffer(16));
+  const v = await buffer(nm, 16);
   assert.strictEqual(liveBuffers(), before);
   nm.rustbuffer_free(v);
   assert.strictEqual(liveBuffers(), before);
@@ -87,12 +69,7 @@ test("a complete the table also lists still hands back a copy", async () => {
   };
   const listed = register(definitions);
   const before = liveBuffers();
-  const future = listed.uniffi_test_fn_future_buffer(16);
-  await pollToReady(listed, future);
-  const status = { code: 0 };
-  const v = listed[COMPLETE_RUST_BUFFER](future, status);
-  listed[FREE](future);
-  assert.strictEqual(status.code, 0);
+  const v = await buffer(listed, 16);
   assert.strictEqual(liveBuffers(), before);
   listed.rustbuffer_free(v);
   assert.strictEqual(liveBuffers(), before);
@@ -102,7 +79,7 @@ test("a complete the table also lists still hands back a copy", async () => {
 
 test("an async result passed back as an argument", async () => {
   const before = liveBuffers();
-  const v = await completeBuffer(nm.uniffi_test_fn_future_buffer(16));
+  const v = await buffer(nm, 16);
   const status = { code: 0 };
   if (process.versions.electron) {
     // Nothing is adopted under Copy, so the result is copied like any V8 array.
@@ -126,11 +103,11 @@ test("the player's continuation shape wins over the table's", async () => {
     hasRustCallStatus: false,
   };
   const other = register(definitions);
-  const { value, status } = await completeU32(
-    other,
-    other.uniffi_test_fn_future_u32(7),
+  const status = { code: 0 };
+  assert.strictEqual(
+    await other.uniffi_test_fn_future_u32(7, status, undefined),
+    7,
   );
-  assert.strictEqual(value, 7);
   assert.strictEqual(status.code, 0);
   assert.strictEqual(liveFutures(), 0);
 });

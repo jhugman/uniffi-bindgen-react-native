@@ -33,11 +33,12 @@ export declare class UniffiNativeModule {
    * are bound to the foreign functions found in the loaded library.
    *
    * A function def carrying `async: { poll, cancel, complete, free, ret }`
-   * also registers those four exports under their own names, with UniFFI's
-   * fixed future shapes. `complete` returns a `RustBuffer` as a JS-owned
-   * copy. `@ubjs/node` then replaces the start function with one entry,
-   * `(...args, status, signal) => Promise`, built by `@ubjs/core`'s
-   * `uniffiAsyncEntry`.
+   * becomes a native async entry, `(...args, status, signal) => Promise`.
+   * It starts the future, and the runtime polls, completes and frees it,
+   * writing `complete`'s status into `status` and resolving with its
+   * result. A `RustBuffer` result is a JS-owned copy. Aborting `signal`
+   * cancels the future. The four future exports are on the returned
+   * object only if the table lists them.
    */
   register(definitions: object): object
   /**

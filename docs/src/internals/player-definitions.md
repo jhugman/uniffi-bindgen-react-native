@@ -14,7 +14,7 @@ Three flavors are players and they share one table:
 | `wasm2` | `@ubjs/wasm`, pure TypeScript | `runtimes/wasm/core` |
 | `jsi2` | a C++ shim over `runtimes/core`, installed as `globalThis.uniffi` | `runtimes/core` |
 
-The bindgen emits the table into `<namespace>-ffi.ts` as a constant named `DEFINITIONS`. The table body is identical across the three flavors except for async functions, since `napi` and `wasm2` run the poll loop and `jsi2` does not. Otherwise only the import that supplies the `FfiType` factory and the call that registers the table differ. See [Per-flavor differences](#per-flavor-differences).
+The bindgen emits the table into `<namespace>-ffi.ts` as a constant named `DEFINITIONS`. The table body is identical across the three flavors except for async functions, since `napi` and `wasm2` run the poll loop and `jsi2` does not (yet). Otherwise only the import that supplies the `FfiType` factory and the call that registers the table differ. See [Per-flavor differences](#per-flavor-differences).
 
 ## The root object
 
@@ -237,11 +237,11 @@ ForeignFutureDroppedCallbackStruct: [
 
 ## Per-flavor differences
 
-The table body is the same text in all three flavors, except that `napi` and `wasm2` run the poll loop: their tables name each async function's future family in `async`, and `jsi2` tables list it as ordinary functions (see [`functions`](#functions)). Beyond that, the template, [`wrapper-ffi-player.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/templates/wrapper-ffi-player.ts), switches only the framing.
+The table body is the same text in all three flavors, except that `napi` and `wasm2` run the poll loop: `napi` in `runtimes/core`, in Rust, and `wasm2` in `@ubjs/core`. Their tables name each async function's future family in `async`, and `jsi2` tables list it as ordinary functions (see [`functions`](#functions)). Beyond that, the template, [`wrapper-ffi-player.ts`](https://github.com/jhugman/uniffi-bindgen-react-native/blob/main/crates/ubrn_bindgen/src/bindings/gen_typescript/templates/wrapper-ffi-player.ts), switches only the framing.
 
 | | `napi` | `wasm2` | `jsi2` |
 | - | ------ | ------- | ------ |
-| Runs the poll loop | yes | yes | no |
+| Runs the poll loop | yes, in `runtimes/core` (Rust) | yes, in `@ubjs/core` (TypeScript) | no: the generated code does |
 | `FfiType` comes from | `@ubjs/node` default export | `@ubjs/core` | `@ubjs/core` |
 | Type check on the literal | none | `satisfies ModuleDefinitions` | none |
 | Registered by | `UniffiNativeModule.open(path).register(DEFINITIONS)` in the getter | `registerSync(PLAYER_DEFINITIONS)` from the generated `index.ts` | `globalThis.uniffi.open(path).register(DEFINITIONS)` in the getter |

@@ -8,6 +8,7 @@
 ## 🦊 What's Changed
 
 - `@ubjs/core` exports `RegisteredPlayer`, `Player<D>` and `AsyncPlayer<D>`; `@ubjs/node`, `@ubjs/wasm` and `@ubjs/worker` keep their names as aliases.
+- `@ubjs/node`: `unload()` now rejects an async call still in flight instead of leaving it pending. Await or abort your async calls first if you need their results ([#540](https://github.com/jhugman/uniffi-bindgen-react-native/pull/540)).
 
 ### Fixes
 

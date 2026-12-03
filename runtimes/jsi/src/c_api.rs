@@ -368,6 +368,7 @@ pub unsafe extern "C" fn ubrn_jsi_register(
             functions,
             callbacks,
             structs,
+            async_functions: HashMap::new(),
         };
 
         let module = Module::new(
