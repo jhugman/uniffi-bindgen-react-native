@@ -12,5 +12,10 @@ dlopen2 = "0.7"
 libffi = "5.0"
 libffi-sys = "4.0"
 
+# The player thread sets its own priority: a QoS class on Apple, a reset to
+# the default on Android.
+[target.'cfg(any(target_vendor = "apple", target_os = "android"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Add as needed for unit tests

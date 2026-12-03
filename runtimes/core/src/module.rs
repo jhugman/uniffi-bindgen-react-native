@@ -199,8 +199,9 @@ pub struct Module {
     /// Reuse is the only thing bounding it, which is what makes it worth
     /// exposing — see [`Module::trampolines_built`].
     pub(crate) trampolines_built: AtomicU64,
-    /// Calls `drive_future` has taken and not yet settled. Per module, while
-    /// the table of calls is process-wide, so a module's count is its own.
+    /// Calls `drive_future` or `drive_future_in_task` has taken and not yet
+    /// settled. Per module, while the table of calls is process-wide, so a
+    /// module's count is its own.
     pub(crate) futures_in_flight: AtomicU64,
 }
 
@@ -402,7 +403,8 @@ pub fn slot_size_align_for_name(tag_name: &str) -> Option<(usize, usize)> {
 // Call methods (prepare_call, call, rustbuffer_*, call_callback_ptr) live in call.rs.
 // Callback methods (make_callback_trampoline, build_vtable) live in callback.rs.
 // Lifecycle methods (is_unloading, unload, unload_force) live in lifecycle.rs.
-// Future methods (drive_future, cancel_future) live in future_driver.rs.
+// Future methods (drive_future, drive_future_in_task, cancel_future,
+// cancel_future_in_task) live in future_driver.rs.
 
 // ---------------------------------------------------------------------------
 // Internal helpers

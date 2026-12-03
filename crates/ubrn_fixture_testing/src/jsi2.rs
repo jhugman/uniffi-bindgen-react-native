@@ -111,11 +111,6 @@ fn test_runner_command(
         .arg(paths::jsi_player_shim_lib().as_str());
     let lib_dir = cdylib_path.parent().expect("cdylib has a parent dir");
     cmd.env("UBRN_JSI_LIB_DIR", lib_dir.as_str());
-    // A script named `*_no_microtasks` runs on a runtime without a microtask
-    // queue, to pin what the player does on one.
-    if test_stem.ends_with("_no_microtasks") {
-        cmd.env("UBRN_TEST_RUNNER_NO_MICROTASKS", "1");
-    }
     paths::add_hermes_dll_paths(&mut cmd);
     cmd
 }

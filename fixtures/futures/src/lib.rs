@@ -10,10 +10,13 @@ extern crate uniffi_runtime_wasm as _;
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     task::{Context, Poll, Waker},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures::future::{AbortHandle, Abortable, Aborted};
@@ -502,6 +505,115 @@ async fn cancel_delay_using_trait(obj: Arc<dyn AsyncParser>, delay_ms: i32) {
     });
     let future = Abortable::new(obj.delay(delay_ms), abort_registration);
     assert_eq!(future.await, Err(Aborted));
+}
+
+// Where async bodies run, and what their callbacks see. One process-wide state
+// is enough because the scripts run their tests one at a time.
+
+static SPINNER_STARTED: AtomicBool = AtomicBool::new(false);
+static SPINNER_RELEASED: AtomicBool = AtomicBool::new(false);
+static PROGRESS_SEEN: AtomicU32 = AtomicU32::new(0);
+
+#[uniffi::export]
+pub fn reset_spinner() {
+    SPINNER_STARTED.store(false, Ordering::SeqCst);
+    SPINNER_RELEASED.store(false, Ordering::SeqCst);
+}
+
+#[uniffi::export]
+pub fn spinner_started() -> bool {
+    SPINNER_STARTED.load(Ordering::SeqCst)
+}
+
+#[uniffi::export]
+pub fn release_spinner() {
+    SPINNER_RELEASED.store(true, Ordering::SeqCst);
+}
+
+/// Spins inside one poll until released or `timeout_ms` passes, and returns
+/// whether it was released. It blocks rather than yielding: with an async
+/// yield, only the first poll would need the caller's thread.
+#[uniffi::export]
+pub async fn spin_until_released(timeout_ms: u32) -> bool {
+    SPINNER_STARTED.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
+    while !SPINNER_RELEASED.load(Ordering::SeqCst) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::yield_now();
+    }
+    true
+}
+
+/// The calling thread's label: its `ThreadId`, never its name. This cdylib
+/// links its own copy of std, which did not spawn the player thread nor the
+/// test-runner's JS thread, so it sees both as unnamed. The id is stable per
+/// thread, so labels can still be compared.
+#[uniffi::export]
+pub fn current_thread_label() -> String {
+    format!("{:?}", thread::current().id())
+}
+
+/// The body's thread before and after a wake from another thread.
+#[uniffi::export]
+pub async fn body_threads() -> Vec<String> {
+    let first = current_thread_label();
+    TimerFuture::new(Duration::from_millis(1)).await;
+    vec![first, current_thread_label()]
+}
+
+/// The body's thread before and after a wake from JS, which completes
+/// `delay` on its own thread.
+#[uniffi::export]
+pub async fn body_threads_around_js(parser: Arc<dyn AsyncParser>) -> Vec<String> {
+    let first = current_thread_label();
+    parser.delay(1).await;
+    vec![first, current_thread_label()]
+}
+
+#[uniffi::export]
+pub async fn echo_ready(value: u32) -> u32 {
+    value
+}
+
+#[uniffi::export(with_foreign)]
+pub trait Listener: Send + Sync {
+    fn on_progress(&self, value: u32);
+    fn on_event(&self, value: u32) -> u32;
+}
+
+/// Listeners call this from `on_progress`, so a body can tell whether JS ran
+/// the callback before it returned to Rust.
+#[uniffi::export]
+pub fn record_progress() {
+    PROGRESS_SEEN.fetch_add(1, Ordering::SeqCst);
+}
+
+#[derive(uniffi::Record)]
+pub struct NotifyOutcome {
+    pub reply_sum: u32,
+    pub progress_lagged: u32,
+}
+
+/// Calls `on_progress` then `on_event` for each of `1..=times`. Returns the sum
+/// of `on_event`'s replies, and how many `on_progress` calls returned before
+/// the listener's `record_progress` had landed.
+#[uniffi::export]
+pub async fn notify_then_return(listener: Arc<dyn Listener>, times: u32) -> NotifyOutcome {
+    let mut outcome = NotifyOutcome {
+        reply_sum: 0,
+        progress_lagged: 0,
+    };
+    for i in 1..=times {
+        let before = PROGRESS_SEEN.load(Ordering::SeqCst);
+        listener.on_progress(i);
+        if PROGRESS_SEEN.load(Ordering::SeqCst) != before + 1 {
+            outcome.progress_lagged += 1;
+        }
+        outcome.reply_sum += listener.on_event(i);
+    }
+    outcome
 }
 
 uniffi::include_scaffolding!("futures");

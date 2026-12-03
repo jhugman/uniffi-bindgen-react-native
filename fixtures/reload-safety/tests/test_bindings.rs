@@ -13,4 +13,7 @@ ubrn_macros::build_foreign_language_testcases! {
     "tests/bindings/test_reload_stale_callback.ts" => [Jsi2],
     "tests/bindings/test_reload_root_pinned.ts" => [Jsi2],
     "tests/bindings/test_reload_parked_worker.ts" => [Jsi2],
+    "tests/bindings/test_reload_parked_player_thread.ts" => [Jsi2],
+    "tests/bindings/test_reload_parked_player_thread_off_thread.ts" => [Jsi2],
+    "tests/bindings/test_reload_parked_player_thread_object.ts" => [Jsi2],
 }

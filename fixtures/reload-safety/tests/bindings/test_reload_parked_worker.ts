@@ -55,7 +55,12 @@ const delay = (ms: number): Promise<void> =>
       if (iteration === 1) {
         t.assertFalse(pingerStarted(), "nothing has started the pinger yet");
         startForeignThreadPinger(pinger);
-        await delay(200);
+        // Wait for pings, not for a fixed time. The runner's timers count from
+        // the last timer to run, not from now, and this line runs while the
+        // script is still being evaluated, so a first delay can end at once.
+        for (let i = 0; i < 40 && pings <= 5; i++) {
+          await delay(50);
+        }
         t.assertTrue(
           pings > 5,
           `the pinger only reached JS ${pings} times: the cross-thread ` +

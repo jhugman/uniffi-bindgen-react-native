@@ -16,4 +16,7 @@ ubrn_macros::build_foreign_language_testcases! {
     // Jsi2 only: only its test-runner destroys a runtime, with a call in
     // flight, while the library stays loaded and the process runs on.
     "tests/bindings/test_reload_in_flight.ts" => [Jsi2],
+    // Jsi2 only: it pins that async bodies run off the JS thread, which only
+    // the player thread does.
+    "tests/bindings/test_player_thread.ts" => [Jsi2],
 }

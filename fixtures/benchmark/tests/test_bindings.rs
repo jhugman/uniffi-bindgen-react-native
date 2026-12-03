@@ -11,4 +11,6 @@ ubrn_macros::build_foreign_language_testcases! {
     "tests/bindings/test_benchmark.ts" => [Jsi, Wasm, Napi, Wasm2, Jsi2],
     // Every call awaited, so one script runs direct and over the Worker.
     "tests/bindings/test_benchmark_async.ts" => [Wasm2, AsyncWasm, AsyncNapi],
+    // Jsi2 only: it times where async calls poll, which is what the player thread changes.
+    "tests/bindings/test_benchmark_futures.ts" => [Jsi2],
 }

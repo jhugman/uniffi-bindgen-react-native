@@ -2276,6 +2276,7 @@ dependencies = [
 name = "uniffi-fixture-reload-safety"
 version = "0.1.0"
 dependencies = [
+ "thiserror 2.0.19",
  "ubrn_fixture_testing",
  "ubrn_macros",
  "uniffi",
@@ -2358,6 +2359,7 @@ name = "uniffi-runtime-core"
 version = "0.1.0"
 dependencies = [
  "dlopen2",
+ "libc",
  "libffi",
  "libffi-sys",
 ]

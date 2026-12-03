@@ -14,6 +14,7 @@ import myModule, {
   asyncNewMegaphone,
   AsyncParser,
   cancelDelayUsingTrait,
+  currentThreadLabel,
   delayUsingTrait,
   fallibleMe,
   FallibleMegaphone,
@@ -21,11 +22,14 @@ import myModule, {
   getSayAfterTraits,
   getSayAfterUdlTraits,
   greet,
+  Listener,
   Megaphone,
   MyError,
   newMegaphone,
   newMyRecord,
+  notifyThenReturn,
   ParserError,
+  recordProgress,
   sayAfter,
   sayAfterWithTokio,
   SharedResourceOptions,
@@ -35,6 +39,7 @@ import myModule, {
   useSharedResource,
   void_,
 } from "@/generated/futures";
+import nativeModule from "@/generated/futures-ffi";
 import { asyncTest, xasyncTest, Asserts, test } from "@/asserts";
 import {
   uniffiRustFutureHandleCount,
@@ -63,6 +68,18 @@ function cancellableDelayPromise(
   });
 }
 
+// Calls in flight in the bridge. Both player bridges (napi and jsi2) expose
+// this diagnostic beside `$uniffiTrampolineCount`; jsi1 has neither, so only
+// there does it read 0. Elsewhere it is called unguarded, so a miswired
+// diagnostic throws rather than makes every check of it vacuous.
+function inFlight(): number {
+  const native = nativeModule() as any;
+  if (typeof native.$uniffiTrampolineCount !== "function") {
+    return 0;
+  }
+  return native.$uniffiFuturesInFlight() as number;
+}
+
 function checkRemainingFutures(t: Asserts) {
   t.assertEqual(
     0,
@@ -77,6 +94,116 @@ function checkRemainingFutures(t: Asserts) {
 }
 
 (async () => {
+  // These three run first: the later "Async callbacks" and "cancellation of
+  // async JS callbacks" tests also call JS from async bodies on another
+  // thread, so if they ran first, a crash or timeout there could not be told
+  // apart from the first of these failing.
+  await asyncTest(
+    "a callback a body makes runs on JS before its call settles",
+    async (t) => {
+      const jsThread = currentThreadLabel(); // the test body runs on the JS thread
+      for (let round = 0; round < 50; round++) {
+        const seen: number[] = [];
+        const threads: string[] = [];
+        const listener: Listener = {
+          onProgress: (_value: number) => {
+            recordProgress();
+          },
+          onEvent: (value: number) => {
+            seen.push(value);
+            threads.push(currentThreadLabel());
+            return value * 10;
+          },
+        };
+        let seenAtSettle = -1;
+        const outcome = await notifyThenReturn(listener, 3).then((v) => {
+          seenAtSettle = seen.length;
+          return v;
+        });
+        t.assertEqual(
+          outcome.replySum,
+          60,
+          `round ${round}: a reply did not reach the body`,
+        );
+        t.assertEqual(
+          outcome.progressLagged,
+          0,
+          `round ${round}: a progress callback returned to Rust before JS ran it`,
+        );
+        t.assertEqual(
+          seenAtSettle,
+          3,
+          `round ${round}: the call settled before its callbacks ran`,
+        );
+        t.assertEqual(seen.join(","), "1,2,3");
+        // A trampoline that called JS straight from the player thread, or from
+        // any other native thread, would pass every check above in the Hermes
+        // runner, whose JS thread is parked meanwhile.
+        t.assertTrue(
+          threads.every((n) => n === jsThread),
+          `round ${round}: callbacks ran on ${threads}, not ${jsThread}`,
+        );
+      }
+      t.end();
+    },
+  );
+
+  await asyncTest(
+    "aborting a parked call settles it as cancelled and leaves nothing in flight",
+    async (t) => {
+      const controller = new AbortController();
+      const started = Date.now();
+      const parked = sleep(10_000, { signal: controller.signal });
+      setTimeout(() => controller.abort(), 20);
+      await t.assertThrowsAsync(
+        (e: any) => e instanceof Error && e.name === "AbortError",
+        async () => parked,
+      );
+      t.assertTrue(
+        Date.now() - started < 1000,
+        "the abort did not cancel the parked call",
+      );
+      t.assertEqual(inFlight(), 0);
+      t.end();
+    },
+  );
+
+  await asyncTest(
+    "aborts racing completions settle every call once",
+    async (t) => {
+      const outcomes = await Promise.allSettled(
+        Array.from({ length: 50 }, (_, i) => {
+          const c = new AbortController();
+          setTimeout(() => c.abort(), i % 4);
+          return sayAfter((i % 3) * 10, String(i), { signal: c.signal });
+        }),
+      );
+      outcomes.forEach((o, i) => {
+        // Its own value, not just any value: a lift into the wrong call fails
+        // here.
+        t.assertTrue(
+          o.status === "fulfilled"
+            ? o.value === `Hello, ${i}!`
+            : o.reason?.name === "AbortError",
+          `${i}: ${JSON.stringify(o)}`,
+        );
+      });
+      // Both outcomes, or no race was run: all fulfilled means aborts stopped
+      // taking effect on short calls (a listener added too late, an abort filter
+      // that drops early cancels). No abort timer fires until all 50 calls have
+      // started, and on a slow machine that takes longer than a 2 ms call, so
+      // the calls run for up to 20 ms: long enough that some are still running
+      // when the aborts fire.
+      const fulfilled = outcomes.filter((o) => o.status === "fulfilled").length;
+      t.assertTrue(
+        fulfilled >= 1 && fulfilled < outcomes.length,
+        `${fulfilled} of ${outcomes.length} fulfilled: no race between abort and completion`,
+      );
+      t.assertEqual(inFlight(), 0);
+      t.end();
+    },
+  );
+
   await asyncTest("Test delay promise", async (t) => {
     console.info("Starting delay");
     await delayPromise(0);

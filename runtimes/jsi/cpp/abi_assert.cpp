@@ -176,6 +176,7 @@ static_assert(sizeof(UbrnFutureScheduleFn) == kPtr,
               "FutureScheduleFn is a pointer");
 static_assert(sizeof(UbrnFutureCompleteFn) == kPtr,
               "FutureCompleteFn is a pointer");
+static_assert(sizeof(UbrnDrainSoonFn) == kPtr, "DrainSoonFn is a pointer");
 
 // UbrnFutureHost { schedule, on_complete, *host_data }.
 static_assert(offsetof(UbrnFutureHost, schedule) == 0,

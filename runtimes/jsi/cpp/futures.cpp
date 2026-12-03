@@ -13,48 +13,24 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
-#include <vector>
 
 namespace ubrn_futures {
 
 struct FutureHostState {
-  // For writeStatus, which frees the error buffer, and returnToJs, which
-  // builds the aliased RustBuffer. Core owns it and never frees it.
-  UbrnJsiModule *module = nullptr;
   // Valid on the JS thread while the module is not aborted: the root sets the
   // abort flag as this runtime is destroyed.
   jsi::Runtime *rt = nullptr;
-  std::thread::id jsThreadId;
-  // Copied off the module, as a trampoline's are, so a task posted from
-  // another thread never reads the module's callback info, which dies with the
-  // runtime.
+  // Copied off the module, as a trampoline's are, so the player thread never
+  // reads the module's callback info, which dies with the runtime.
   std::shared_ptr<facebook::react::CallInvoker> callInvoker;
   std::shared_ptr<ubrn_cb::AbortState> abortState;
-  // Guards the queue and drainQueued, both only touched on the JS thread. Never
-  // held while a task runs: a poll can wake its own future inline and call
-  // schedule again on this thread.
-  std::mutex mtx;
-  // Tasks scheduled on the JS thread that no drain has taken yet.
-  std::vector<std::pair<UbrnFutureTaskFn, void *>> queue;
-  // Whether a drain is already on its way, by microtask or by post, so the
-  // queue needs no other.
-  bool drainQueued = false;
-  // The JS function queueMicrotask is given. Leaked with the state, so it is
-  // never released into a runtime that has gone.
-  std::shared_ptr<jsi::Function> drain;
-  // Whether this runtime accepted a microtask when the host was made. Without
-  // a queue, every poll would wait for a posted task, after timers and UI work,
-  // so the async entry refuses to start a call instead.
-  bool hasMicrotaskQueue = false;
+  // Finished calls waiting to be lifted on the JS thread. Never freed, like
+  // this state: the player thread can push to it after the runtime has gone.
+  UbrnCompletionQueue *completions = nullptr;
 };
 
 namespace {
-
-const char *const kNeedsMicrotasks =
-    "uniffi: async calls need React Native's microtask queue (React Native "
-    "0.77 or later, new architecture)";
 
 const char *const kAbandoned =
     "uniffi: the library was unloaded while this call was in flight";
@@ -73,117 +49,22 @@ struct AsyncCall {
   UbrnJsiModule *module = nullptr;
 };
 
+// A finished call, copied out on the player thread, where on_complete's
+// `status` and `ret` are valid only for the length of the call, and lifted on
+// the JS thread.
+struct CompletedCall {
+  AsyncCall *call = nullptr;
+  const FutureHostState *host = nullptr;
+  uint8_t outcome = UBRN_FUTURE_ABANDONED;
+  bool hasStatus = false;
+  ubrn_cb::RustCallStatus status{};
+  alignas(8) uint8_t ret[sizeof(UbrnRustBuffer)] = {};
+  bool retTooWide = false;
+};
+
 bool isAborted(const std::shared_ptr<ubrn_cb::AbortState> &state) {
   std::lock_guard<std::mutex> lk(state->mtx);
   return state->aborted;
-}
-
-// Core requires each task to run exactly once, so one that throws must not
-// skip the tasks after it, nor escape into whatever is draining.
-void runTask(UbrnFutureTaskFn task, void *taskData) {
-  try {
-    task(taskData);
-  } catch (...) {
-  }
-}
-
-// Runs the tasks queued before it started. A task they schedule lands in a
-// fresh microtask, so other JS microtasks run between the polls of a future
-// that keeps waking itself.
-void drainTasks(FutureHostState *s) {
-  std::vector<std::pair<UbrnFutureTaskFn, void *>> tasks;
-  {
-    std::lock_guard<std::mutex> lk(s->mtx);
-    // Cleared with the swap, so a task scheduled after it always queues a
-    // drain.
-    s->drainQueued = false;
-    tasks.swap(s->queue);
-  }
-  for (const auto &t : tasks) {
-    runTask(t.first, t.second);
-  }
-}
-
-// The drain as a posted task, for a runtime that refused the microtask. The
-// entry checks for a microtask queue before it starts a call, so this is only
-// reached if the runtime refuses one later.
-void postDrain(FutureHostState *s) {
-  try {
-    if (s->callInvoker != nullptr) {
-      auto abortState = s->abortState;
-      s->callInvoker->invokeAsync([s, abortState](jsi::Runtime &) {
-        try {
-          // As for a posted task: a runtime torn down since the post is not
-          // touched.
-          if (isAborted(abortState)) {
-            return;
-          }
-          drainTasks(s);
-        } catch (...) {
-        }
-      });
-      return;
-    }
-  } catch (...) {
-  }
-  // No drain is on its way. Left set, drainQueued would stop every later task
-  // on this thread queueing one, and the module's calls would wedge; cleared,
-  // the next schedule tries again and takes these tasks with its own.
-  std::lock_guard<std::mutex> lk(s->mtx);
-  s->drainQueued = false;
-}
-
-// Runs task(taskData) soon on the JS thread, and never before returning. Each
-// task ends up in exactly one place: the queue, on the JS thread, or a posted
-// task, from any other. Once the module is aborted it goes nowhere, and its
-// call never settles, because no JS is left to hear about it.
-extern "C" void futureSchedule(UbrnFutureTaskFn task, void *taskData,
-                               const void *hostData) {
-  try {
-    auto *s = static_cast<FutureHostState *>(const_cast<void *>(hostData));
-    if (isAborted(s->abortState)) {
-      return;
-    }
-    if (std::this_thread::get_id() != s->jsThreadId) {
-      if (s->callInvoker == nullptr) {
-        return;
-      }
-      // A filter, not a barrier, as in cb_dispatch: an abort between this
-      // check and the post still queues the task, which re-reads the flag
-      // before it runs. Holding the mutex across the post would call into the
-      // host's scheduler under one of our own locks.
-      auto abortState = s->abortState;
-      s->callInvoker->invokeAsync([task, taskData, abortState](jsi::Runtime &) {
-        try {
-          if (isAborted(abortState)) {
-            return;
-          }
-          task(taskData);
-        } catch (...) {
-        }
-      });
-      return;
-    }
-    bool queueDrain = false;
-    {
-      std::lock_guard<std::mutex> lk(s->mtx);
-      s->queue.emplace_back(task, taskData);
-      queueDrain = !s->drainQueued;
-      s->drainQueued = true;
-    }
-    if (!queueDrain) {
-      return;
-    }
-    try {
-      s->rt->queueMicrotask(*s->drain);
-    } catch (...) {
-      // Hermes throws when the runtime has no microtask queue. drainQueued
-      // stays set until the posted drain runs, so no second one is queued
-      // before it.
-      postDrain(s);
-    }
-  } catch (...) {
-  }
 }
 
 jsi::Value makeError(jsi::Runtime &rt, const std::string &message) {
@@ -213,32 +94,17 @@ void rejectWithMessage(jsi::Runtime &rt, const AsyncCall &call,
 // Writes complete's status into the call's status object, and converts its
 // return.
 jsi::Value completedValue(jsi::Runtime &rt, const AsyncCall &call,
-                          const void *status, const uint8_t *ret,
-                          size_t retLen) {
-  if (status == nullptr) {
-    throw jsi::JSError(rt, "uniffi: a completed call had no status");
-  }
-  // `ret` is valid only during on_complete, so it is copied out first.
-  uint8_t out[sizeof(UbrnRustBuffer)] = {};
-  if (retLen > sizeof(out)) {
-    throw jsi::JSError(rt, "uniffi jsi player: an async return is wider than "
-                           "a RustBuffer");
-  }
-  if (ret != nullptr && retLen > 0) {
-    memcpy(out, ret, retLen);
-  }
-  ubrn_cb::RustCallStatus rcs{};
-  memcpy(&rcs, status, sizeof(rcs));
-
+                          const ubrn_cb::RustCallStatus &status,
+                          const uint8_t *ret) {
   std::exception_ptr writeFailed;
   try {
-    ubrn_call::writeStatus(rt, call.module, *call.status, rcs);
+    ubrn_call::writeStatus(rt, call.module, *call.status, status);
   } catch (...) {
     writeFailed = std::current_exception();
   }
   // Converted even when the status could not be written, so a returned
   // RustBuffer still belongs to a JS view, which frees it when collected.
-  jsi::Value value = ubrn_call::returnToJs(rt, call.module, call.retTag, out);
+  jsi::Value value = ubrn_call::returnToJs(rt, call.module, call.retTag, ret);
   if (writeFailed) {
     std::rethrow_exception(writeFailed);
   }
@@ -246,14 +112,20 @@ jsi::Value completedValue(jsi::Runtime &rt, const AsyncCall &call,
 }
 
 // Resolves or rejects the call's Promise, whatever goes wrong on the way.
-void settle(jsi::Runtime &rt, const AsyncCall &call, uint8_t outcome,
-            const void *status, const uint8_t *ret, size_t retLen) {
-  if (outcome != UBRN_FUTURE_COMPLETED) {
+void settle(jsi::Runtime &rt, const AsyncCall &call, const CompletedCall &cc) {
+  if (cc.outcome != UBRN_FUTURE_COMPLETED) {
     rejectWithMessage(rt, call, kAbandoned);
     return;
   }
   try {
-    jsi::Value value = completedValue(rt, call, status, ret, retLen);
+    if (!cc.hasStatus) {
+      throw jsi::JSError(rt, "uniffi: a completed call had no status");
+    }
+    if (cc.retTooWide) {
+      throw jsi::JSError(rt, "uniffi jsi player: an async return is wider "
+                             "than a RustBuffer");
+    }
+    jsi::Value value = completedValue(rt, call, cc.status, cc.ret);
     call.resolve->call(rt, value);
   } catch (const jsi::JSError &e) {
     rejectWith(rt, call, e.value());
@@ -281,7 +153,27 @@ void removeListener(jsi::Runtime &rt, const AsyncCall &call) {
   }
 }
 
-// Reports a finished call to JS, from a task core runs on the JS thread.
+// Settles a finished call's Promise, on the JS thread, from a drain of its
+// module's completion queue. Rust runs the drain and calls this through an
+// extern "C" pointer, so nothing may unwind out of it, and the drain has
+// already taken this whole batch: an escape would lose every entry after this
+// one.
+extern "C" void liftCompletion(void *data) {
+  // Both freed on every path, here on the thread that owns the call's JS
+  // values.
+  std::unique_ptr<CompletedCall> cc(static_cast<CompletedCall *>(data));
+  std::unique_ptr<AsyncCall> call(cc->call);
+  try {
+    jsi::Runtime &rt = *cc->host->rt;
+    settle(rt, *call, *cc);
+    removeListener(rt, *call);
+  } catch (...) {
+  }
+}
+
+// Reports a finished call, on the player thread. Copies the result out, since
+// `status` and `ret` die with this call, and queues its lift for the JS thread;
+// it never touches JS itself.
 extern "C" void futureOnComplete(void *callData, uint8_t outcome,
                                  const void *status, const uint8_t *ret,
                                  size_t retLen, const void *hostData) {
@@ -290,15 +182,52 @@ extern "C" void futureOnComplete(void *callData, uint8_t outcome,
     // Checked before the outcome: a call driven after disarm is still
     // reported, as abandoned, and by then the runtime may be gone. The call
     // is leaked rather than deleted, because deleting it would release its
-    // JS values into that runtime.
+    // JS values into that runtime, from the wrong thread. A RustBuffer in
+    // `ret` or in the status, which this hook owns, leaks with it.
     if (isAborted(host->abortState)) {
       return;
     }
-    auto *call = static_cast<AsyncCall *>(callData);
-    jsi::Runtime &rt = *host->rt;
-    settle(rt, *call, outcome, status, ret, retLen);
-    removeListener(rt, *call);
-    delete call;
+    auto cc = std::make_unique<CompletedCall>();
+    cc->call = static_cast<AsyncCall *>(callData);
+    cc->host = host;
+    cc->outcome = outcome;
+    cc->hasStatus = status != nullptr;
+    if (status != nullptr) {
+      memcpy(&cc->status, status, sizeof(cc->status));
+    }
+    cc->retTooWide = retLen > sizeof(cc->ret);
+    if (ret != nullptr && retLen > 0 && !cc->retTooWide) {
+      memcpy(cc->ret, ret, retLen);
+    }
+    ubrn_jsi_completion_queue_push(host->completions, liftCompletion,
+                                   cc.release());
+  } catch (...) {
+  }
+}
+
+// The completion queue's "drain soon", called on the player thread when the
+// queue goes from empty to non-empty: posts one drain for the whole burst. Rust
+// calls this through an extern "C" pointer, and building the posted function
+// can throw, so nothing may escape.
+extern "C" void drainSoon(const void *hostData) {
+  try {
+    const auto *s = static_cast<const FutureHostState *>(hostData);
+    // A filter, not a barrier, as in cb_dispatch: an abort between this check
+    // and the post still posts, and the drain re-reads the flag before it
+    // touches the runtime.
+    if (isAborted(s->abortState) || s->callInvoker == nullptr) {
+      return;
+    }
+    auto abortState = s->abortState;
+    s->callInvoker->invokeAsync([s, abortState](jsi::Runtime &) {
+      try {
+        if (isAborted(abortState)) {
+          return;
+        }
+        ubrn_jsi_completion_queue_drain(s->completions);
+      } catch (...) {
+      }
+    });
   } catch (...) {
   }
 }
@@ -321,8 +250,9 @@ void listenForAbort(jsi::Runtime &rt, UbrnJsiModule *m, uint64_t id,
                    listener);
   call.signal = std::make_shared<jsi::Object>(std::move(signal));
   call.listener = std::make_shared<jsi::Function>(std::move(listener));
-  // A sync callback reached during the first poll may have aborted the signal
-  // before the listener existed, and events don't replay.
+  // The generated wrapper normally rejects an already-aborted signal before
+  // the call starts. Abort events don't replay, so a signal aborted before
+  // the listener existed would otherwise never cancel.
   auto aborted = call.signal->getProperty(rt, "aborted");
   if (aborted.isBool() && aborted.getBool()) {
     ubrn_jsi_future_cancel(m, id);
@@ -334,43 +264,18 @@ void listenForAbort(jsi::Runtime &rt, UbrnJsiModule *m, uint64_t id,
 FutureHostState *createFutureHost(jsi::Runtime &rt,
                                   const ubrn_cb::ModuleCallbackInfo &info) {
   auto state = std::make_unique<FutureHostState>();
-  state->module = info.module;
   state->rt = &rt;
-  state->jsThreadId = info.jsThreadId;
   state->callInvoker = info.callInvoker;
   state->abortState = info.abortState;
-  // The drain finds the state through a raw pointer: the state is leaked, so
-  // the pointer outlives every function that captures it.
-  FutureHostState *raw = state.get();
-  state->drain =
-      std::make_shared<jsi::Function>(jsi::Function::createFromHostFunction(
-          rt, jsi::PropNameID::forAscii(rt, "uniffiRunFutureTasks"), 0,
-          [raw](jsi::Runtime &, const jsi::Value &, const jsi::Value *,
-                size_t) -> jsi::Value {
-            try {
-              drainTasks(raw);
-            } catch (...) {
-            }
-            return jsi::Value::undefined();
-          }));
-  // Hermes throws when the runtime has no microtask queue; a runtime that has
-  // one runs this no-op with its next microtasks. JSC with microtasks off
-  // accepts the probe and never drains it, which no probe can tell apart.
-  try {
-    rt.queueMicrotask(jsi::Function::createFromHostFunction(
-        rt, jsi::PropNameID::forAscii(rt, "uniffiProbeMicrotasks"), 0,
-        [](jsi::Runtime &, const jsi::Value &, const jsi::Value *,
-           size_t) -> jsi::Value { return jsi::Value::undefined(); }));
-    state->hasMicrotaskQueue = true;
-  } catch (...) {
-    state->hasMicrotaskQueue = false;
-  }
+  // The queue finds the state through a raw pointer: the state is leaked, so
+  // the pointer outlives the queue's every use of it.
+  state->completions = ubrn_jsi_completion_queue_new(drainSoon, state.get());
   return state.release();
 }
 
 UbrnFutureHost futureHost(FutureHostState *state) {
   UbrnFutureHost host{};
-  host.schedule = futureSchedule;
+  host.schedule = ubrn_jsi_player_thread_schedule;
   host.on_complete = futureOnComplete;
   host.host_data = state;
   return host;
@@ -400,8 +305,12 @@ jsi::Value callAsyncEntry(jsi::Runtime &rt, UbrnJsiModule *m,
     throw jsi::JSError(rt, "uniffi jsi player: async function " + info.name +
                                " was registered without a future host");
   }
-  if (!host->hasMicrotaskQueue) {
-    throw jsi::JSError(rt, kNeedsMicrotasks);
+  // Only the invoker can post the drain that settles this call, so without
+  // one its Promise would stay pending for ever.
+  if (host->callInvoker == nullptr) {
+    throw jsi::JSError(rt, "uniffi jsi player: async function " + info.name +
+                               " needs a CallInvoker, and the player was "
+                               "installed without one");
   }
   uint8_t handle[sizeof(uint64_t)] = {};
   if (info.retSize != sizeof(handle)) {
@@ -457,8 +366,9 @@ jsi::Value callAsyncEntry(jsi::Runtime &rt, UbrnJsiModule *m,
     // Core kept nothing, so `call` is still the only owner and frees it.
     throw jsi::JSError(rt, std::string("uniffi jsi player: ") + err);
   }
-  // Core owns the call now. It reports the call only from a task, which runs
-  // on this thread after this entry has returned, so `raw` stays live below.
+  // Core owns the call now. on_complete runs on the player thread, possibly
+  // before drive returned, but only queues a lift, which runs on this thread in
+  // a later task, so `raw` stays live below.
   call.release();
 
   if (count > nDeclared + 1 && args[nDeclared + 1].isObject()) {
@@ -466,7 +376,7 @@ jsi::Value callAsyncEntry(jsi::Runtime &rt, UbrnJsiModule *m,
       listenForAbort(rt, m, id, *raw, args[nDeclared + 1].getObject(rt));
     } catch (...) {
       // Cancelled rather than left running unseen; the call still settles,
-      // and is freed, through on_complete.
+      // and is freed, through its lift.
       ubrn_jsi_future_cancel(m, id);
       throw;
     }

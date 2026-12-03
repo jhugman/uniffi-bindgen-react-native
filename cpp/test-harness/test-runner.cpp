@@ -133,13 +133,9 @@ static std::shared_ptr<facebook::jsi::Runtime> createRuntime() {
   auto gcConfig = ::hermes::vm::GCConfig::Builder()
                       .withMaxHeapSize(1u << 30) // 1 GB
                       .build();
-  // A fixture can ask for a runtime without a microtask queue, as an older
-  // React Native host builds, to check what the player does on one.
-  const char *noMicrotasks = std::getenv("UBRN_TEST_RUNNER_NO_MICROTASKS");
-  const bool microtasks = !(noMicrotasks && std::string(noMicrotasks) == "1");
   auto runtimeConfig = ::hermes::vm::RuntimeConfig::Builder()
                            .withIntl(false)
-                           .withMicrotaskQueue(microtasks)
+                           .withMicrotaskQueue(true)
                            .withGCConfig(gcConfig)
                            .build();
   return facebook::hermes::makeHermesRuntime(runtimeConfig);
@@ -220,6 +216,44 @@ static void installGc(facebook::jsi::Runtime &runtime) {
   runtime.global().setProperty(runtime, "__hermesGc", fn);
 }
 
+// Set by `__tearDownOffThread()`; main clears it before each iteration.
+static bool s_tearDownOffThread = false;
+
+// `__tearDownOffThread()`: destroy this iteration's runtime on another thread
+// once its event loop ends. React Native on Android does that: it joins the JS
+// thread, then destroys the runtime on a background thread, so the runtime's
+// host objects die off the JS thread with nothing left draining its invoker.
+static void installTearDownOffThread(facebook::jsi::Runtime &runtime) {
+  auto fn = facebook::jsi::Function::createFromHostFunction(
+      runtime,
+      facebook::jsi::PropNameID::forAscii(runtime, "__tearDownOffThread"), 0,
+      [](facebook::jsi::Runtime &, const facebook::jsi::Value &,
+         const facebook::jsi::Value *, size_t) -> facebook::jsi::Value {
+        s_tearDownOffThread = true;
+        return facebook::jsi::Value::undefined();
+      });
+  runtime.global().setProperty(runtime, "__tearDownOffThread", fn);
+}
+
+// `__invokeAsyncCount()`: how many tasks this runtime's invoker has been
+// posted, so a test can check that work is batched.
+static void installInvokeAsyncCount(
+    facebook::jsi::Runtime &runtime,
+    std::shared_ptr<uniffi::testing::MyCallInvoker> invoker) {
+  // Weak: the runtime's global must not keep the invoker alive.
+  std::weak_ptr<uniffi::testing::MyCallInvoker> weak = invoker;
+  auto fn = facebook::jsi::Function::createFromHostFunction(
+      runtime,
+      facebook::jsi::PropNameID::forAscii(runtime, "__invokeAsyncCount"), 0,
+      [weak](facebook::jsi::Runtime &, const facebook::jsi::Value &,
+             const facebook::jsi::Value *, size_t) -> facebook::jsi::Value {
+        auto invoker = weak.lock();
+        return facebook::jsi::Value(
+            invoker ? static_cast<double>(invoker->postCount()) : 0.0);
+      });
+  runtime.global().setProperty(runtime, "__invokeAsyncCount", fn);
+}
+
 static int runEventLoop(facebook::jsi::Runtime &runtime,
                         std::shared_ptr<uniffi::testing::MyCallInvoker> invoker,
                         const std::string &jsCode, const char *jsPath) {
@@ -227,6 +261,8 @@ static int runEventLoop(facebook::jsi::Runtime &runtime,
     installPerformanceNow(runtime);
     installHeapInfo(runtime);
     installGc(runtime);
+    installTearDownOffThread(runtime);
+    installInvokeAsyncCount(runtime, invoker);
     facebook::jsi::Object helpers =
         runtime
             .evaluateJavaScript(
@@ -340,6 +376,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < iterations; i++) {
       std::cout << "Running iteration " << (i + 1) << std::endl;
 
+      s_tearDownOffThread = false;
       auto runtime = createRuntime();
       auto invoker = std::make_shared<uniffi::testing::MyCallInvoker>(*runtime);
 
@@ -354,7 +391,11 @@ int main(int argc, char **argv) {
       if (status != 0)
         return status;
 
-      // Runtime will be destroyed here when shared_ptr goes out of scope
+      if (s_tearDownOffThread) {
+        std::thread([rt = std::move(runtime)]() mutable { rt.reset(); }).join();
+      }
+      // Otherwise the runtime is destroyed here, on this thread, when its
+      // shared_ptr goes out of scope.
     }
 
     return 0;

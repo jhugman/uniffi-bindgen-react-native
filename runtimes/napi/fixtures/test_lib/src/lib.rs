@@ -3,7 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/
  */
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -416,6 +416,10 @@ static NEXT_FUTURE: AtomicU64 = AtomicU64::new(1);
 static WAKE_LOCK: Mutex<()> = Mutex::new(());
 static WAKER_ENTERED: AtomicBool = AtomicBool::new(false);
 
+/// Handles `cancel` was given after they were freed. A set, not a count, because tests
+/// share this library and run at once; handles are never reused, so each is one call's.
+static CANCELLED_AFTER_FREE: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
 fn start_future(outcome: Option<Outcome>, waker: Option<Waker>) -> u64 {
     start_future_with(FutureState {
         outcome,
@@ -558,6 +562,7 @@ pub extern "C" fn uniffi_test_rust_future_poll(handle: u64, cb: RustFutureContin
 pub extern "C" fn uniffi_test_rust_future_cancel(handle: u64) {
     let _wake = WAKE_LOCK.lock().unwrap();
     let Some(future) = find_future(handle) else {
+        CANCELLED_AFTER_FREE.lock().unwrap().insert(handle);
         return;
     };
     let continuation = {
@@ -618,6 +623,16 @@ pub extern "C" fn uniffi_test_live_future_count(status: &mut RustCallStatus) -> 
 pub extern "C" fn uniffi_test_future_is_live(handle: u64, status: &mut RustCallStatus) -> i8 {
     status.code = 0;
     FUTURES.lock().unwrap().contains_key(&handle) as i8
+}
+
+/// 1 if `cancel` reached `handle` after it was freed: in UniFFI, a use-after-free.
+#[no_mangle]
+pub extern "C" fn uniffi_test_future_cancelled_after_free(
+    handle: u64,
+    status: &mut RustCallStatus,
+) -> i8 {
+    status.code = 0;
+    CANCELLED_AFTER_FREE.lock().unwrap().contains(&handle) as i8
 }
 
 /// 1 once the under-lock waker holds `WAKE_LOCK`.

@@ -15,6 +15,7 @@ use libffi::middle::{Cif, Closure, Type};
 
 use crate::call::ArgLayout;
 use crate::cif::ffi_type_for;
+use crate::ffi_c_types::RustCallStatusC;
 use crate::module::Module;
 use crate::spec::{CallbackDef, StructDef};
 use crate::{Error, FfiTypeDesc, Result};
@@ -36,6 +37,9 @@ pub type IsJsThreadFn = extern "C" fn(user_data: *const c_void) -> bool;
 /// An opaque function pointer suitable for storing in a VTable slot.
 pub type CallbackFnPtr = *const c_void;
 
+/// UniFFI's `RustCallStatusCode::UnexpectedError`.
+const CALL_UNEXPECTED_ERROR: i8 = 2;
+
 /// Per-trampoline state leaked to a stable address for the lifetime of the module.
 pub(crate) struct TrampolineUserdata {
     arg_layout: ArgLayout,
@@ -45,6 +49,9 @@ pub(crate) struct TrampolineUserdata {
     is_js_thread: IsJsThreadFn,
     frontend_user_data: *const c_void,
     unloading_flag: Arc<AtomicBool>,
+    /// The callback hands a handle back through `out_return`, beside a
+    /// status. See `trampoline_body` for why that needs care.
+    handle_return: bool,
 }
 
 // SAFETY: TrampolineUserdata is leaked with a stable address. Its function pointers
@@ -99,6 +106,29 @@ unsafe extern "C" fn trampoline_body(
     use std::sync::atomic::Ordering;
 
     let ret_ptr = ret as *mut c_void as *mut u8;
+
+    // A handle has no empty value: zero is a null pointer, which UniFFI lifts
+    // and then reads through. So a callback that hands one back starts as an
+    // unexpected failure, and that is what Rust reads on every path where the
+    // foreign side never answers: the module unloading, just below, and a
+    // frontend that returns without having run the function, as when its
+    // runtime is torn down mid-call. A frontend that did run it writes the
+    // status the foreign side gave, success included. Every other return has
+    // an empty value, and keeps reading as that.
+    if userdata.handle_return {
+        let rcs_idx = userdata.arg_layout.arg_slots.len();
+        // SAFETY: `handle_return` is set only for a callback with a
+        // RustCallStatus, whose CIF ends in that pointer argument, so `args`
+        // holds an entry at `rcs_idx` addressing the pointer. UniFFI passes
+        // the address of its caller's status, live for this call, and nothing
+        // else reads or writes it before the frontend is called.
+        unsafe {
+            let status = *(*args.add(rcs_idx) as *const *mut RustCallStatusC);
+            if !status.is_null() {
+                (*status).code = CALL_UNEXPECTED_ERROR;
+            }
+        }
+    }
 
     // If the module is shutting down, zero the return value and bail.
     if userdata.unloading_flag.load(Ordering::Acquire) {
@@ -213,6 +243,9 @@ impl Module {
             is_js_thread,
             frontend_user_data: user_data,
             unloading_flag: self.lifecycle.unloading_flag_arc(),
+            handle_return: def.out_return
+                && def.has_rust_call_status
+                && def.ret == FfiTypeDesc::Handle,
         });
         let userdata_ref: &'static TrampolineUserdata = Box::leak(userdata);
 
@@ -434,6 +467,94 @@ mod tests {
             .make_callback_trampoline("method", on_js, dispatch, is_js, std::ptr::null())
             .expect_err("a disarmed module must refuse to build");
         assert!(matches!(err, Error::Unloading), "got {err:?}");
+    }
+
+    /// A vtable method as UniFFI declares one that returns `ret`: the object's
+    /// handle, then the out-return and status pointers.
+    fn module_with_method_returning(ret: FfiTypeDesc) -> Arc<Module> {
+        let mut callbacks = HashMap::new();
+        callbacks.insert(
+            "method".to_string(),
+            CallbackDef {
+                args: vec![FfiTypeDesc::Handle],
+                ret,
+                has_rust_call_status: true,
+                out_return: true,
+            },
+        );
+        test_module(callbacks, Default::default())
+    }
+
+    type Method = extern "C" fn(u64, *mut c_void, *mut RustCallStatusC);
+
+    /// Calls the trampoline as Rust would, and returns the status code and
+    /// the out-return it reads back. The out-return is wide enough for a
+    /// handle; a RustBuffer return is never written by these frontends.
+    fn call_method(m: &Arc<Module>, on_js_thread: OnJsThreadFn) -> (i8, u64) {
+        let fn_ptr = m
+            .make_callback_trampoline("method", on_js_thread, dispatch, is_js, std::ptr::null())
+            .expect("an armed module builds a trampoline");
+        call_built_method(fn_ptr)
+    }
+
+    fn call_built_method(fn_ptr: CallbackFnPtr) -> (i8, u64) {
+        // SAFETY: the trampoline was built for a callback of this signature.
+        let method: Method = unsafe { std::mem::transmute(fn_ptr) };
+        let mut status = RustCallStatusC::default();
+        let mut out = [0u64; 4];
+        method(1, out.as_mut_ptr().cast(), &mut status);
+        (status.code, out[0])
+    }
+
+    /// A frontend whose foreign side answers: status 0 and a handle.
+    extern "C" fn on_js_answers(args: *const u8, _ret: *mut u8, _user_data: *const c_void) {
+        let pointer = size_of::<*const c_void>();
+        // SAFETY: the layout is the handle, then the out-return pointer, then
+        // the status pointer, each addressing what `call_built_method` passed.
+        unsafe {
+            let out = args
+                .add(size_of::<u64>())
+                .cast::<*mut u64>()
+                .read_unaligned();
+            let status = args
+                .add(size_of::<u64>() + pointer)
+                .cast::<*mut RustCallStatusC>()
+                .read_unaligned();
+            *out = 0x5eed;
+            (*status).code = 0;
+        }
+    }
+
+    #[test]
+    fn a_handle_method_the_frontend_answers_succeeds() {
+        let m = module_with_method_returning(FfiTypeDesc::Handle);
+        assert_eq!(call_method(&m, on_js_answers), (0, 0x5eed));
+    }
+
+    /// A frontend that returns without running the function, as one does when
+    /// its runtime has gone, must not leave Rust a null handle to lift.
+    #[test]
+    fn a_handle_method_nobody_answers_is_an_unexpected_error() {
+        let m = module_with_method_returning(FfiTypeDesc::Handle);
+        assert_eq!(call_method(&m, on_js), (CALL_UNEXPECTED_ERROR, 0));
+    }
+
+    #[test]
+    fn a_handle_method_called_after_disarm_is_an_unexpected_error() {
+        let m = module_with_method_returning(FfiTypeDesc::Handle);
+        let fn_ptr = m
+            .make_callback_trampoline("method", on_js_answers, dispatch, is_js, std::ptr::null())
+            .expect("an armed module builds a trampoline");
+        m.disarm().expect("disarm");
+        assert_eq!(call_built_method(fn_ptr), (CALL_UNEXPECTED_ERROR, 0));
+    }
+
+    /// Every other return has an empty value, which Rust goes on reading.
+    #[test]
+    fn a_string_method_nobody_answers_still_succeeds_empty() {
+        let m = module_with_method_returning(FfiTypeDesc::RustBuffer);
+        assert_eq!(call_method(&m, on_js), (0, 0));
+        m.disarm().expect("disarm");
     }
 
     /// Same reasoning one level up: every fn pointer a vtable would carry is

@@ -22,20 +22,48 @@ bypassed the library throws at import.
 ### Versions
 
 `@ubjs/react-native` supports React Native releases from the last 12 months:
-**0.83 or later** as of this release, as its peer range says.
-
-Async calls run on a loop inside `@ubjs/react-native`, which queues its work on
-React Native's microtask queue. That needs the new architecture, with the
-microtask queue on, which is the default there.
-
-Without the queue, async calls fail rather than run late. On Hermes, each one
-throws "uniffi: async calls need React Native's microtask queue" and starts
-nothing. On JSC with microtasks off, the player cannot tell, and async calls
-never settle. Sync calls work either way.
+**0.83 or later** as of this release, as its peer range says. Nothing tests
+older releases or the old architecture.
 
 Regenerate your bindings and upgrade `@ubjs/react-native` to the same release
 together: bindings generated for this release against an older
 `@ubjs/react-native` throw `IncompatiblePlayer` on the first async call.
+
+### Where async work runs
+
+Async functions run their Rust code on one native thread, `ubrn-player`, which
+every library in the app shares. Sync calls still run on the JS thread.
+
+An async call settles after a hop to that thread and back. On Android that
+costs about 0.2 ms: measured on a Pixel 9a with React Native 0.88, a call that
+is ready at once takes 0.15 to 0.35 ms, and one woken from another thread 0.3
+to 0.6 ms. Nearly all of that is waking threads, so slower cores pay about the
+same. On an iPhone 15 the hop costs nothing measurable: the same calls take
+15 µs and 21 µs, no slower than when they ran on the JS thread. If your app
+makes hundreds of small async calls in a burst on Android, batch them.
+
+When an async body calls back into JS, through a callback interface or a
+foreign trait, the thread waits until JS has run the callback, and every other
+async call waits with it. A library that minds can spawn the work onto its own
+runtime.
+
+There is no ordering between an async call's body and the calls you make after
+starting it: the body may run at the same time as them.
+
+Don't hold a Rust lock across a callback into JS if a sync call also takes that
+lock. The body waits for JS, JS waits for the lock, and neither moves.
+
+On a reload, async calls still in flight never settle, a body waiting on a
+callback is released, and the thread goes on to serve the next runtime. Until
+the next start registers the library again, the old runtime's callbacks return
+empty values (`false`, `0`, `""`), and one that returns anything else, such as
+an object, a record or a list, fails as a throwing callback does; after that, a
+body still running from the old runtime can reach the new one. So an async body should reach its next
+`await` promptly after a callback returns, and must not loop on callbacks.
+
+For library authors: async bodies run on a thread that is not the JS thread, so
+state that a sync call keeps in a thread-local is not visible to them, and on
+Android that thread is not attached to the JVM.
 
 ## For library authors
 
