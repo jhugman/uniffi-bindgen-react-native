@@ -9,6 +9,11 @@
 
 - `@ubjs/core` exports `RegisteredPlayer`, `Player<D>` and `AsyncPlayer<D>`; `@ubjs/node`, `@ubjs/wasm` and `@ubjs/worker` keep their names as aliases.
 
+### Fixes
+
+- `@ubjs/wasm`: a `u32` or `u64` that Rust returns arrives unsigned, so `u32::MAX` is `4294967295` rather than `-1`.
+- `@ubjs/wasm`: a bytes, record, list or optional argument is no longer lost when a later argument to the same call is big enough to grow wasm memory.
+
 **Full Changelog**: https://github.com/jhugman/uniffi-bindgen-react-native/compare/0.31.0-8...main
 
 ---

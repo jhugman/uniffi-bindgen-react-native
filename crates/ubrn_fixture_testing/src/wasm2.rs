@@ -8,7 +8,7 @@ use std::process::Command;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::{metadata, paths, run_cmd_quietly, Flavor};
+use crate::{conformance, metadata, paths, run_cmd_quietly, Flavor};
 
 /// The outputs of [`prepare`]: everything a flavor needs to write its own
 /// bootstrap and hand off to `run_tsx_with_preload`.
@@ -86,6 +86,57 @@ pub fn run_test(crate_name: &str, test_script: &str, target_tmpdir: &str) {
     let _tsconfig_guard =
         crate::CleanupFile::new(crate::write_fixture_tsconfig(&p.fixture_dir, Flavor::Wasm2));
     crate::run_tsx_with_preload(test_script, &bootstrap);
+}
+
+/// Run a conformance rung script under the Wasm2 flavor, and check its summary.
+///
+/// Called from `build_conformance_testcases!`-generated `#[test]` functions.
+pub fn run_conformance(crate_name: &str, test_script: &str, target_tmpdir: &str) {
+    conformance::run_filtered(|filter| run_rung(crate_name, test_script, target_tmpdir, filter));
+}
+
+/// As [`run_conformance`], but unfiltered, and returning the failure so a
+/// selftest can expect one.
+pub fn try_run_conformance(
+    crate_name: &str,
+    test_script: &str,
+    target_tmpdir: &str,
+) -> Result<(), String> {
+    run_rung(crate_name, test_script, target_tmpdir, None)
+}
+
+fn run_rung(
+    crate_name: &str,
+    test_script: &str,
+    target_tmpdir: &str,
+    filter: Option<&str>,
+) -> Result<(), String> {
+    let _lock = crate::lock_fixture();
+    let p = prepare(crate_name, target_tmpdir, Flavor::Wasm2);
+    conformance::write_host_module(&p.ts_dir, &wasm2_host(&p.lib_stem, filter));
+    let _tsconfig_guard =
+        crate::CleanupFile::new(crate::write_fixture_tsconfig(&p.fixture_dir, Flavor::Wasm2));
+    conformance::run_rung_script(&["--expose-gc", "--experimental-wasm-modules"], test_script)
+}
+
+/// The wasm2 `ConformanceHost`: a player registered straight from the
+/// definitions, so the generated `initialize()` never runs. `fresh` opens a
+/// new instance, with its own memory and table.
+fn wasm2_host(lib_stem: &str, filter: Option<&str>) -> String {
+    let filter = conformance::filter_literal(filter);
+    format!(
+        r#"import {{ writeSync }} from "node:fs";
+import {{ openWasm }} from "@ubjs/wasm";
+import type {{ ConformanceHost }} from "@/conformance";
+import {{ PLAYER_DEFINITIONS }} from "./conformance-ffi";
+const wasm = new URL("./{lib_stem}.wasm", import.meta.url);
+const open = async () => (await openWasm(wasm)).registerSync(PLAYER_DEFINITIONS) as any;
+export const host: ConformanceHost = {{
+  flavour: "wasm2", profile: "sync", capabilities: [], filter: {filter},
+  open, fresh: open, log: (line) => {{ writeSync(1, line + "\n"); }},
+}};
+"#
+    )
 }
 
 /// Write the preload that initialises the generated bindings, and return its

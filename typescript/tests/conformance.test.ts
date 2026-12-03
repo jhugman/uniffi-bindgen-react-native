@@ -1,0 +1,503 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/
+ */
+import type { RegisteredPlayer } from "../src/player";
+import { asyncTest } from "../testing/asserts";
+import {
+  type Case,
+  type CaseResult,
+  type ConformanceHost,
+  type RungReport,
+  runCases,
+} from "../testing/conformance";
+
+const PREFIX = "uniffi_uniffi_conformance_fn_func_";
+const OPTIONS = { leakCounter: "harness_live_allocations" };
+
+// The crate's state, as the fake player's functions see it.
+type Fake = { allocations: number; trampolines: number };
+
+function fakePlayer(
+  fake: Fake,
+  extra: Record<string, (...args: any[]) => any> = {},
+): RegisteredPlayer {
+  const player: Record<string, (...args: any[]) => any> = {
+    rustbuffer_alloc: (n: number) => new Uint8Array(n),
+    rustbuffer_free: (_view: Uint8Array) => {},
+    // Like the real export, it writes a RustCallStatus.
+    harness_live_allocations: (status: { code: number }) => {
+      status.code = 0;
+      return fake.allocations;
+    },
+  };
+  player[PREFIX + "r01_ok"] = (status: { code: number }) => 1;
+  Object.keys(extra).forEach((k) => (player[k] = extra[k]));
+  return player as RegisteredPlayer;
+}
+
+function fakeHost(
+  player: RegisteredPlayer,
+  more: Partial<ConformanceHost> = {},
+): ConformanceHost & { lines: string[] } {
+  const lines: string[] = [];
+  return {
+    flavour: "fake",
+    profile: "sync",
+    capabilities: [],
+    open: () => Promise.resolve(player),
+    log: (line: string) => lines.push(line),
+    lines,
+    ...more,
+  };
+}
+
+function aCase(id: string, run: Case["run"], more: Partial<Case> = {}): Case {
+  return {
+    id,
+    rule: `rule of ${id}`,
+    profiles: ["sync", "async"],
+    needs: [],
+    run,
+    ...more,
+  };
+}
+
+function resultOf(report: RungReport, id: string): CaseResult {
+  const found = report.results.filter((r) => r.id === id);
+  if (found.length !== 1) {
+    throw new Error(`expected one result for ${id}, found ${found.length}`);
+  }
+  return found[0];
+}
+
+asyncTest("a non-zero status fails call but not callStatus", async (t) => {
+  const boom = [98, 111, 111, 109]; // "boom"
+  const player = fakePlayer(
+    { allocations: 0, trampolines: 0 },
+    {
+      [PREFIX + "r01_panics"]: (status: any) => {
+        status.code = 2;
+        status.errorBuf = new Uint8Array(boom);
+      },
+    },
+  );
+  const report = await runCases(
+    1,
+    fakeHost(player),
+    [
+      aCase("r01.call", async (c) => {
+        await c.call(PREFIX + "r01_panics");
+      }),
+      aCase("r01.status", async (c) => {
+        const { status } = await c.callStatus(PREFIX + "r01_panics");
+        c.assert.assertEqual(status.code, 2);
+        await c.call(PREFIX + "r01_ok");
+      }),
+      aCase("r01.missing", async (c) => {
+        await c.call(PREFIX + "r01_absent");
+      }),
+    ],
+    {},
+    OPTIONS,
+  );
+  t.assertEqual(
+    resultOf(report, "r01.call").detail,
+    `${PREFIX}r01_panics: status 2: boom`,
+  );
+  t.assertEqual(resultOf(report, "r01.status").outcome, "pass");
+  t.assertEqual(
+    resultOf(report, "r01.missing").detail,
+    `player has no function ${PREFIX}r01_absent`,
+  );
+  t.end();
+});
+
+asyncTest(
+  "a todo is todo only for the failure it names; one that passes, or names no case, fails the rung",
+  async (t) => {
+    const host = fakeHost(fakePlayer({ allocations: 0, trampolines: 0 }));
+    const cases = [
+      aCase("r01.broken", async (c) => {
+        await c.call(PREFIX + "r01_ok");
+        c.assert.fail("still broken");
+      }),
+      aCase("r01.ok", async (c) => {
+        await c.call(PREFIX + "r01_ok");
+      }),
+    ];
+    const broken = (failsWith: string) => ({
+      fake: { "r01.broken": { reason: "issue #1", failsWith } },
+    });
+    const stillTodo = await runCases(
+      1,
+      host,
+      cases,
+      broken("still broken"),
+      OPTIONS,
+    );
+    t.assertEqual(resultOf(stillTodo, "r01.broken").outcome, "todo");
+    t.assertFalse(stillTodo.failed, `problems: ${stillTodo.problems}`);
+
+    const otherwise = await runCases(
+      1,
+      host,
+      cases,
+      broken("no thenable"),
+      OPTIONS,
+    );
+    t.assertEqual(resultOf(otherwise, "r01.broken").outcome, "fail");
+    t.assertTrue(otherwise.failed);
+
+    const todoOk = {
+      fake: { "r01.ok": { reason: "issue #2", failsWith: "anything" } },
+    };
+    const fixed = await runCases(1, host, [cases[1]], todoOk, OPTIONS);
+    const result = resultOf(fixed, "r01.ok");
+    t.assertEqual(result.outcome, "todo-passed");
+    t.assertEqual(result.detail, "remove r01.ok from todo.fake");
+    t.assertTrue(fixed.failed);
+
+    // Each rung checks only its own namespace.
+    const gone = { other: { "r01.gone": { reason: "", failsWith: "" } } };
+    const elsewhere = { other: { "r02.gone": { reason: "", failsWith: "" } } };
+    const stale = await runCases(1, host, [cases[1]], gone, OPTIONS);
+    t.assertEqual(stale.problems, [
+      "todo.other names r01.gone, which is no case of rung 1",
+    ]);
+    const fine = await runCases(1, host, [cases[1]], elsewhere, OPTIONS);
+    t.assertEqual(fine.problems, []);
+    t.end();
+  },
+);
+
+asyncTest(
+  "a missing capability or profile is not applicable and says so",
+  async (t) => {
+    const host = fakeHost(fakePlayer({ allocations: 0, trampolines: 0 }));
+    let ran = 0;
+    const report = await runCases(
+      1,
+      host,
+      [
+        aCase("r01.ok", async (c) => {
+          await c.call(PREFIX + "r01_ok");
+        }),
+        aCase("r01.threads", async () => void ran++, { needs: ["threads"] }),
+        aCase("r01.async", async () => void ran++, { profiles: ["async"] }),
+      ],
+      {},
+      OPTIONS,
+    );
+    t.assertEqual(ran, 0);
+    const threads = resultOf(report, "r01.threads");
+    t.assertEqual(threads.outcome, "not-applicable");
+    t.assertEqual(threads.detail, "needs threads");
+    const async = resultOf(report, "r01.async");
+    t.assertEqual(async.outcome, "not-applicable");
+    t.assertEqual(async.detail, "profile async");
+    t.assertFalse(report.failed, `problems: ${report.problems}`);
+    t.end();
+  },
+);
+
+asyncTest(
+  "a sync function that returns a thenable fails the case",
+  async (t) => {
+    const player = fakePlayer(
+      { allocations: 0, trampolines: 0 },
+      { [PREFIX + "r01_promises"]: () => Promise.resolve(1) },
+    );
+    const report = await runCases(
+      1,
+      fakeHost(player),
+      [
+        aCase("r01.thenable", async (c) => {
+          await c.call(PREFIX + "r01_promises");
+        }),
+      ],
+      {},
+      OPTIONS,
+    );
+    t.assertEqual(
+      resultOf(report, "r01.thenable").detail,
+      `sync function ${PREFIX}r01_promises returned a thenable`,
+    );
+    t.end();
+  },
+);
+
+asyncTest(
+  "a case that leaks one allocation per run fails the leak check",
+  async (t) => {
+    const fake = { allocations: 0, trampolines: 0 };
+    const host = fakeHost(fakePlayer(fake));
+    const leaks = aCase(
+      "r01.leaks",
+      async (c) => {
+        await c.call(PREFIX + "r01_ok");
+        fake.allocations++;
+      },
+      { leakCheck: true },
+    );
+
+    const caught = await runCases(1, host, [leaks], {}, OPTIONS);
+    t.assertEqual(resultOf(caught, "r01.leaks").outcome, "fail");
+    t.assertEqual(resultOf(caught, "r01.leaks").detail, "leaked 1 allocations");
+    t.end();
+  },
+);
+
+asyncTest("a grown trampoline count fails the leak check", async (t) => {
+  const fake = { allocations: 0, trampolines: 0 };
+  const player = fakePlayer(fake, {
+    $uniffiTrampolineCount: () => fake.trampolines,
+  });
+  const report = await runCases(
+    1,
+    fakeHost(player),
+    [
+      aCase(
+        "r01.trampolines",
+        async (c) => {
+          await c.call(PREFIX + "r01_ok");
+          fake.trampolines += 2;
+        },
+        { leakCheck: true },
+      ),
+    ],
+    {},
+    OPTIONS,
+  );
+  t.assertEqual(
+    resultOf(report, "r01.trampolines").detail,
+    "trampolines grew by 2",
+  );
+  t.end();
+});
+
+asyncTest(
+  "an owned export no passing case called fails coverage",
+  async (t) => {
+    const player = fakePlayer(
+      { allocations: 0, trampolines: 0 },
+      {
+        [PREFIX + "r01_never"]: () => 0,
+        [PREFIX + "r01_only_failing"]: () => 0,
+        [PREFIX + "r02_next_rung"]: () => 0,
+        $uniffiTrampolineCount: () => 0,
+      },
+    );
+    const report = await runCases(
+      1,
+      fakeHost(player),
+      [
+        aCase("r01.ok", async (c) => {
+          await c.call(PREFIX + "r01_ok");
+        }),
+        aCase("r01.fails", async (c) => {
+          await c.call(PREFIX + "r01_only_failing");
+          c.assert.fail("on purpose");
+        }),
+      ],
+      {},
+      OPTIONS,
+    );
+    t.assertEqual(report.problems, [
+      `no passing case called ${PREFIX}r01_never`,
+      `no passing case called ${PREFIX}r01_only_failing`,
+    ]);
+    t.assertTrue(report.coverageChecked);
+    t.assertTrue(report.failed);
+    t.end();
+  },
+);
+
+asyncTest("a rung that owns no exports fails coverage", async (t) => {
+  const report = await runCases(
+    2,
+    fakeHost(fakePlayer({ allocations: 0, trampolines: 0 })),
+    [
+      aCase("r02.misnamed", async (c) => {
+        await c.call(PREFIX + "r01_ok");
+      }),
+    ],
+    {},
+    OPTIONS,
+  );
+  t.assertEqual(report.problems, ["rung 2 owns no exports"]);
+  t.assertTrue(report.coverageChecked);
+  t.assertTrue(report.failed);
+
+  // Rung 0 is the selftest's, and owns nothing by design.
+  const selftest = await runCases(
+    0,
+    fakeHost(fakePlayer({ allocations: 0, trampolines: 0 })),
+    [aCase("r00.ok", async () => {})],
+    {},
+    OPTIONS,
+  );
+  t.assertEqual(selftest.problems, []);
+  t.end();
+});
+
+asyncTest("rung 1 fails an export no rung owns", async (t) => {
+  const player = fakePlayer(
+    { allocations: 0, trampolines: 0 },
+    {
+      [PREFIX + "unnumbered"]: () => 0,
+      [PREFIX + "harness_live_big"]: () => 0,
+      // jsi2's shim adds its string helpers to every player.
+      ubrn_uniffi_internal_fn_func_ffi__string_to_buffer: () => 0,
+      uniffi_uniffi_conformance_fn_method_counter_get: () => 0,
+    },
+  );
+  const cases = [
+    aCase("r01.ok", async (c) => {
+      await c.call(PREFIX + "r01_ok");
+    }),
+  ];
+  const first = await runCases(1, fakeHost(player), cases, {}, OPTIONS);
+  t.assertEqual(first.problems, [
+    `no rung owns ${PREFIX}unnumbered`,
+    "no rung owns uniffi_uniffi_conformance_fn_method_counter_get",
+  ]);
+  t.assertTrue(first.failed);
+
+  // Only rung 1 says so, or every rung would repeat it.
+  const withR02 = fakePlayer(
+    { allocations: 0, trampolines: 0 },
+    {
+      [PREFIX + "unnumbered"]: () => 0,
+      [PREFIX + "r02_echo"]: () => 0,
+    },
+  );
+  const second = await runCases(
+    2,
+    fakeHost(withR02),
+    [
+      aCase("r02.echo", async (c) => {
+        await c.call(PREFIX + "r02_echo");
+      }),
+    ],
+    {},
+    OPTIONS,
+  );
+  t.assertEqual(second.problems, []);
+  t.end();
+});
+
+asyncTest("a filter that matches nothing fails the rung", async (t) => {
+  const host = fakeHost(fakePlayer({ allocations: 0, trampolines: 0 }), {
+    filter: "r09,r10.x",
+  });
+  const report = await runCases(
+    1,
+    host,
+    [aCase("r01.ok", async () => {})],
+    {},
+    OPTIONS,
+  );
+  t.assertEqual(report.problems, ['filter "r09,r10.x" matched no cases']);
+  t.assertTrue(report.failed);
+  t.end();
+});
+
+asyncTest("a run where every case is not applicable fails", async (t) => {
+  const host = fakeHost(fakePlayer({ allocations: 0, trampolines: 0 }), {
+    filter: "r01.threads",
+  });
+  const report = await runCases(
+    1,
+    host,
+    [aCase("r01.threads", async () => {}, { needs: ["threads"] })],
+    {},
+    OPTIONS,
+  );
+  t.assertEqual(report.problems, ["no cases ran"]);
+  t.assertTrue(report.failed);
+  t.end();
+});
+
+asyncTest(
+  "an isolated case gets a fresh player when the host has one",
+  async (t) => {
+    const which = (name: string) =>
+      fakePlayer(
+        { allocations: 0, trampolines: 0 },
+        { [PREFIX + "r01_which"]: () => name },
+      );
+    let freshCount = 0;
+    const host = fakeHost(which("shared"), {
+      fresh: () => {
+        freshCount++;
+        return Promise.resolve(which("fresh"));
+      },
+    });
+    const seen: Record<string, unknown> = {};
+    const report = await runCases(
+      1,
+      host,
+      [
+        aCase("r01.shared", async (c) => {
+          await c.call(PREFIX + "r01_ok");
+          seen.shared = await c.call(PREFIX + "r01_which");
+        }),
+        aCase(
+          "r01.isolated",
+          async (c) => {
+            seen.isolated = await c.call(PREFIX + "r01_which");
+          },
+          { isolate: true },
+        ),
+      ],
+      {},
+      OPTIONS,
+    );
+    t.assertEqual(seen, { shared: "shared", isolated: "fresh" });
+    t.assertEqual(freshCount, 1);
+    t.assertFalse(report.failed, `problems: ${report.problems}`);
+
+    const noFresh = fakeHost(which("shared"));
+    await runCases(
+      1,
+      noFresh,
+      [
+        aCase(
+          "r01.isolated",
+          async (c) => {
+            seen.isolated = await c.call(PREFIX + "r01_which");
+          },
+          { isolate: true },
+        ),
+      ],
+      {},
+      OPTIONS,
+    );
+    t.assertEqual(seen.isolated, "shared");
+    t.end();
+  },
+);
+
+asyncTest("start lines precede each case", async (t) => {
+  const order: string[] = [];
+  const host = fakeHost(fakePlayer({ allocations: 0, trampolines: 0 }), {
+    log: (line: string) => order.push(line),
+  });
+  await runCases(
+    1,
+    host,
+    [
+      aCase("a", async (c) => {
+        order.push("run a");
+        await c.call(PREFIX + "r01_ok");
+      }),
+      aCase("b", async () => void order.push("run b")),
+    ],
+    {},
+    OPTIONS,
+  );
+  t.assertEqual(order, ["start: a", "run a", "start: b", "run b"]);
+  t.end();
+});

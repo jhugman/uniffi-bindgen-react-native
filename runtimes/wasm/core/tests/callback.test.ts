@@ -204,7 +204,7 @@ const SHAPE_DEF = {
 
 async function openHost() {
   const mod = await UniffiNativeModule.open(CB_HOST_BYTES);
-  await mod.register({
+  const player = await mod.register({
     symbols: {
       rustbuffer_alloc: "_",
       rustbuffer_free: "_",
@@ -214,11 +214,11 @@ async function openHost() {
     callbacks: { Shape: SHAPE_DEF },
     structs: {},
   });
-  return mod;
+  return { mod, player };
 }
 
 test("registering many instances does not consume shapes", async () => {
-  const mod = await openHost();
+  const { mod } = await openHost();
   const before = mod.callbacks.defineShape("Shape", SHAPE_DEF);
   for (let i = 0; i < 1000; i++) {
     mod.callbacks.register("Shape", (x: number) => x + i, SHAPE_DEF);
@@ -233,7 +233,7 @@ test("registering many instances does not consume shapes", async () => {
 });
 
 test("installing the same closure repeatedly reuses its slot", async () => {
-  const mod = await openHost();
+  const { mod } = await openHost();
   const fn = (x: number) => x;
   const first = mod.callbacks.installCallbackFunction(fn, SHAPE_DEF);
   for (let i = 0; i < 100; i++) {
@@ -245,8 +245,18 @@ test("installing the same closure repeatedly reuses its slot", async () => {
   }
 });
 
+test("the player counts the function-table slots it grows", async () => {
+  const { mod, player } = await openHost();
+  const before = player.$uniffiTrampolineCount();
+  const fn = (x: number) => x;
+  mod.callbacks.installCallbackFunction(fn, SHAPE_DEF);
+  assert.strictEqual(player.$uniffiTrampolineCount(), before + 1);
+  mod.callbacks.installCallbackFunction(fn, SHAPE_DEF);
+  assert.strictEqual(player.$uniffiTrampolineCount(), before + 1);
+});
+
 test("shape ids are not capped at 255", async () => {
-  const mod = await openHost();
+  const { mod } = await openHost();
   // Distinct closures each take their own shape by design, so 300 of them
   // means 300 shapes.
   let slot = -1;

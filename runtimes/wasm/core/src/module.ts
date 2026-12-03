@@ -6,7 +6,13 @@
 import type { RegisteredPlayer } from "@ubjs/core";
 import { Memory } from "./memory.js";
 import { Scratch } from "./scratch.js";
-import { compileStructLayout, type StructLayout } from "./marshal.js";
+import {
+  allocatedView,
+  compileStructLayout,
+  forgetAllocatedView,
+  recordAllocatedView,
+  type StructLayout,
+} from "./marshal.js";
 import {
   specializeExport,
   getCapacityHint,
@@ -333,19 +339,26 @@ export class UniffiNativeModule {
      * Allocate `n` bytes of wasm linear memory and return a Uint8Array view
      * over them. The view aliases wasm memory directly — no copy.
      *
-     * Lifetime: the caller MUST call `rustbuffer_free(view)` before any other
-     * wasm operation that could trigger `WebAssembly.Memory.grow` (which
-     * detaches the underlying ArrayBuffer). Common detaching operations
-     * include subsequent `rustbuffer_alloc` calls and FFI calls that allocate
-     * Rust-side. After detachment, the view's byteLength becomes 0 and
-     * `rustbuffer_free(view)` will leak the original allocation.
+     * Lifetime: fill the view before any other wasm operation that could
+     * trigger `WebAssembly.Memory.grow`, such as a later `rustbuffer_alloc`:
+     * growth detaches the view, leaving it byteLength 0. The view is
+     * recorded, so passing it as an argument or to `rustbuffer_free` still
+     * reaches its allocation after growth.
      */
     const rustbufferAlloc = (n: number): Uint8Array => {
       if (n === 0) return new Uint8Array(0);
       const ptr = alloc(n, 1);
-      return new Uint8Array(memory.buffer(), ptr, n);
+      const view = new Uint8Array(memory.buffer(), ptr, n);
+      recordAllocatedView(memory, view);
+      return view;
     };
     const rustbufferFree = (view: Uint8Array): void => {
+      const allocated = allocatedView(memory, view);
+      if (allocated !== undefined) {
+        forgetAllocatedView(view);
+        free(allocated.ptr, allocated.len, 1);
+        return;
+      }
       const hint = getCapacityHint(view);
       if (view.byteLength === 0 && hint === undefined) return;
       if (view.buffer !== memory.buffer()) {
@@ -360,8 +373,8 @@ export class UniffiNativeModule {
       }
       // Rust may over-allocate a returned RustBuffer, so its capacity can
       // exceed the view's byteLength. The handoff path stashes the real
-      // capacity via `setCapacityHint`. Views from `rustbuffer_alloc` carry no
-      // hint because their length already is the allocation size.
+      // capacity via `setCapacityHint`, unless it equals the length, which
+      // is then the allocation size.
       const cap = hint ?? view.byteLength;
       if (cap === 0) return;
       free(view.byteOffset, cap, 1);
@@ -375,6 +388,9 @@ export class UniffiNativeModule {
     }
     result.rustbuffer_alloc = rustbufferAlloc;
     result.rustbuffer_free = rustbufferFree;
+    // A diagnostic, named to match napi's and JSI's: the `$` keeps it out of
+    // the FFI surface.
+    result.$uniffiTrampolineCount = () => this.callbacks.trampolineCount();
 
     return result;
   }

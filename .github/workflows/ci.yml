@@ -83,6 +83,8 @@ jobs:
   integration-tests-jsi2-bindings:
     name: 🧩 Integration tests (JSI2 player bindings)
     runs-on: ubuntu-latest
+    # A conformance run has its own wall clock, a fixture run has none; fail long before GitHub's 6 hours.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
 
@@ -130,6 +132,8 @@ jobs:
   integration-tests-wasm2-bindings:
     name: 🧩 Integration tests (WASM2 player bindings)
     runs-on: ubuntu-latest
+    # A conformance run has its own wall clock, a fixture run has none; fail long before GitHub's 6 hours.
+    timeout-minutes: 60
     steps:
       - name: Free up disk space
         uses: jlumbroso/free-disk-space@main
@@ -201,9 +205,6 @@ jobs:
         run: |
           cargo build -p uniffi-napi-test-lib
           cargo build -p uniffi-fixture-simple
-
-      - name: Build arithmetic example
-        run: cargo build -p uniffi-example-arithmetic
 
       - name: Run runtime tests
         run: cd runtimes/napi && npm test

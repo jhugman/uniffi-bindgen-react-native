@@ -77,25 +77,6 @@ test("freeing a plain JS Uint8Array is refused, not passed to the allocator", ()
   );
 });
 
-test("a returned buffer whose capacity equals its length is still released", () => {
-  // `capacity == byteLength` is the case where the marker looks redundant. It is not:
-  // with an authoritative marker, skipping the write would make the view unfreeable.
-  const nm = openModule();
-  const before = live(nm);
-
-  const status = { code: 0 };
-  const view = nm.uniffi_test_fn_make_buffer(0x11, 32, status);
-  assert.strictEqual(status.code, 0);
-  assert.strictEqual(view.byteLength, 32);
-  nm.rustbuffer_free(view);
-
-  assert.deepStrictEqual(
-    live(nm),
-    before,
-    "the allocation must be fully released",
-  );
-});
-
 test("a returned buffer with spare capacity and no payload releases that capacity", () => {
   // len == 0 with capacity > 0. A zero-length typed array cannot carry the data pointer
   // forward, so the handoff must release the allocation itself: by the time a caller

@@ -2079,6 +2079,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "uniffi-fixture-conformance"
+version = "0.22.0"
+dependencies = [
+ "thiserror 2.0.19",
+ "ubrn_fixture_testing",
+ "ubrn_macros",
+ "uniffi",
+ "uniffi-runtime-wasm",
+ "uniffi_core",
+]
+
+[[package]]
 name = "uniffi-fixture-coverall"
 version = "0.22.0"
 dependencies = [

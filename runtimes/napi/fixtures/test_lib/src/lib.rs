@@ -36,51 +36,11 @@ pub extern "C" fn uniffi_test_fn_add(a: i32, b: i32, status: &mut RustCallStatus
     a + b
 }
 
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_negate(x: i8, status: &mut RustCallStatus) -> i8 {
-    status.code = 0;
-    -x
-}
-
+// A handle above 2^53, which no uniffi crate on a desktop returns.
 #[no_mangle]
 pub extern "C" fn uniffi_test_fn_handle(status: &mut RustCallStatus) -> u64 {
     status.code = 0;
     0xDEAD_BEEF_1234_5678u64
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_void(status: &mut RustCallStatus) {
-    status.code = 0;
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_double(x: f64, status: &mut RustCallStatus) -> f64 {
-    status.code = 0;
-    x * 2.0
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_float32_half(x: f32, status: &mut RustCallStatus) -> f32 {
-    status.code = 0;
-    x / 2.0
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_i16_negate(x: i16, status: &mut RustCallStatus) -> i16 {
-    status.code = 0;
-    -x
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_u16_double(x: u16, status: &mut RustCallStatus) -> u16 {
-    status.code = 0;
-    x * 2
-}
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_i64_negate(x: i64, status: &mut RustCallStatus) -> i64 {
-    status.code = 0;
-    -x
 }
 
 // --- RustBuffer helpers ---
@@ -227,31 +187,7 @@ pub extern "C" fn uniffi_test_fn_echo_buffer(
     new_buf
 }
 
-// --- RustBuffer multi-arg and utility functions ---
-
-#[no_mangle]
-pub extern "C" fn uniffi_test_fn_concat_buffers(
-    buf1: RustBuffer,
-    buf2: RustBuffer,
-    status: &mut RustCallStatus,
-) -> RustBuffer {
-    status.code = 0;
-    let len1 = buf1.len as usize;
-    let len2 = buf2.len as usize;
-
-    // Collect bytes from both buffers, then free originals
-    let mut combined = Vec::with_capacity(len1 + len2);
-    if len1 > 0 && !buf1.data.is_null() {
-        combined.extend_from_slice(unsafe { std::slice::from_raw_parts(buf1.data, len1) });
-    }
-    if len2 > 0 && !buf2.data.is_null() {
-        combined.extend_from_slice(unsafe { std::slice::from_raw_parts(buf2.data, len2) });
-    }
-    free_buffer(buf1);
-    free_buffer(buf2);
-
-    alloc_rustbuffer(&combined)
-}
+// --- RustBuffer utility functions ---
 
 #[no_mangle]
 pub extern "C" fn uniffi_test_fn_buffer_len(buf: RustBuffer, status: &mut RustCallStatus) -> u32 {

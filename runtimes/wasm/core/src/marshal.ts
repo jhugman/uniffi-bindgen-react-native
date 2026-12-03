@@ -36,19 +36,55 @@ export function writeRustBuffer(m: Memory, ptr: number, rb: RustBufferLike) {
   m.writeU32(ptr + RB_DATAPTR_OFF, rb.dataPtr);
 }
 
+interface AllocatedView {
+  memory: Memory;
+  ptr: number;
+  len: number;
+}
+
+// Where each `rustbuffer_alloc` view's bytes live. Generated code lowers every
+// argument before the call, so a later argument's allocation can grow memory
+// and detach an earlier view: it then reads as byteOffset 0 and byteLength 0,
+// but its bytes are still at the same address. Weak keys, so a record never
+// keeps its view alive.
+const allocatedViews = new WeakMap<Uint8Array, AllocatedView>();
+
+export function recordAllocatedView(m: Memory, view: Uint8Array): void {
+  allocatedViews.set(view, {
+    memory: m,
+    ptr: view.byteOffset,
+    len: view.byteLength,
+  });
+}
+
+/** The record of a view `rustbuffer_alloc` made over `m`, if it made it. */
+export function allocatedView(
+  m: Memory,
+  view: Uint8Array,
+): AllocatedView | undefined {
+  const record = allocatedViews.get(view);
+  return record !== undefined && record.memory === m ? record : undefined;
+}
+
+export function forgetAllocatedView(view: Uint8Array): void {
+  allocatedViews.delete(view);
+}
+
 /**
  * Write a 24-byte `RustBuffer` struct at `ptr` (`capacity = len = bytes
  * .byteLength`, `dataPtr` pointing at the payload bytes inside wasm memory).
  *
- * Two payload paths:
+ * Three payload paths:
  *
- * 1. **Wasm-aliased view (`lower(value, rustbuffer_alloc)`):** the converter
- *    has already written its bytes directly into a wasm allocation obtained
- *    from `rustbuffer_alloc(n)` — `bytes.buffer` is the wasm linear memory
- *    and `bytes.byteOffset` is the `dataPtr`. We just forward
- *    `(byteOffset, byteLength)` into the struct.
+ * 1. **A `rustbuffer_alloc` view (`lower(value, rustbuffer_alloc)`):** the
+ *    converter has already written its bytes into the allocation, so we
+ *    forward its recorded `(ptr, len)`, which outlive a detaching growth.
+ *    The record is then forgotten: Rust owns the bytes, so a later
+ *    `rustbuffer_free` of the view must not free them again.
  *
- * 2. **JS-owned `Uint8Array`:** allocate a fresh wasm buffer of the right
+ * 2. **Another view over wasm memory:** forward `(byteOffset, byteLength)`.
+ *
+ * 3. **JS-owned `Uint8Array`:** allocate a fresh wasm buffer of the right
  *    size and copy bytes in.
  *
  * Used on every wasm2 lower path that hands a `Uint8Array` to Rust through
@@ -57,10 +93,8 @@ export function writeRustBuffer(m: Memory, ptr: number, rb: RustBufferLike) {
  * Ownership of the payload bytes transfers to Rust, so the caller does
  * not free `dataPtr`.
  *
- * Throws if `bytes` is a detached view. A detached view is unrecoverable
- * (we cannot read its contents to copy them, and the source buffer is no
- * longer valid wasm memory either). It indicates a contract violation —
- * a wasm-aliased view was held across an operation that grew wasm memory.
+ * Any other detached view reads as byteLength 0, so it lowers as an empty
+ * buffer: its bytes are unreadable, and there is nothing to copy.
  */
 export function writeRustBufferPayload(
   m: Memory,
@@ -68,6 +102,13 @@ export function writeRustBufferPayload(
   ptr: number,
   bytes: Uint8Array,
 ): void {
+  const allocated = allocatedView(m, bytes);
+  if (allocated !== undefined) {
+    const n = BigInt(allocated.len);
+    writeRustBuffer(m, ptr, { capacity: n, len: n, dataPtr: allocated.ptr });
+    forgetAllocatedView(bytes);
+    return;
+  }
   const len = bytes.byteLength;
   let dataPtr = 0;
   if (len > 0) {
@@ -75,9 +116,9 @@ export function writeRustBufferPayload(
       // Already aliased to wasm memory — no realloc, no copy.
       dataPtr = bytes.byteOffset;
     } else if (bytes.buffer.byteLength === 0) {
-      // The source view's ArrayBuffer was detached, almost certainly because
-      // wasm memory grew between `rustbuffer_alloc(n)` and this call. We
-      // cannot recover: the bytes are unreadable.
+      // Not reached by a detached view: its byteLength reads 0, so it skips
+      // this block and lowers as empty. Only a view claiming bytes over a
+      // buffer that reports none could get here.
       throw new Error(
         "writeRustBufferPayload: source view is detached — wasm memory grew " +
           "between rustbuffer_alloc(n) and the FFI call. The view must not " +

@@ -28,30 +28,3 @@ export function lowerString(s) {
 export function liftString(buf) {
   return decoder.decode(buf);
 }
-
-/**
- * Read a length-prefixed string field from a DataView at the given byte offset.
- * Used for String fields inside compound types (records, enums) which are
- * serialized as: 4-byte big-endian i32 length, then UTF-8 bytes.
- * Returns { value: string, nextOffset: number }.
- */
-function readStringField(view, offset) {
-  const len = view.getInt32(offset, false);
-  const bytes = new Uint8Array(view.buffer, view.byteOffset + offset + 4, len);
-  return { value: decoder.decode(bytes), nextOffset: offset + 4 + len };
-}
-
-/**
- * Lift a UniFFI error enum from a Uint8Array (from RustCallStatus.errorBuf).
- * Reads: 4-byte big-endian Int32 variant index, then variant fields.
- * Returns { variant: number, ...fields }.
- *
- * For ArithmeticError::DivisionByZero { reason: String }:
- *   variant=1, reason=<string field with 4-byte length prefix>
- */
-export function liftArithmeticError(buf) {
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const variant = view.getInt32(0, false);
-  const { value: reason } = readStringField(view, 4);
-  return { variant, reason };
-}
