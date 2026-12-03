@@ -6,6 +6,7 @@
 // To run:
 //   cargo test -p uniffi-fixture-gc-callbacks-crasher -- async_wasm
 //   cargo test -p uniffi-fixture-gc-callbacks-crasher -- async_napi
+//   cargo test -p uniffi-fixture-gc-callbacks-crasher -- async_jsi2
 
 import { asyncTest } from "@/asserts";
 import {

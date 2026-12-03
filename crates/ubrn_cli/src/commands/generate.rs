@@ -141,6 +141,9 @@ pub(crate) struct GenerateAllCommand {
 
     /// Whether to generate native bindings or not.
     native_bindings: bool,
+
+    /// Sets `asyncDelivery` for every crate of the library.
+    async_delivery: bool,
 }
 
 impl GenerateAllCommand {
@@ -154,6 +157,7 @@ impl GenerateAllCommand {
             project_config,
             platform: None,
             native_bindings,
+            async_delivery: false,
         }
     }
 
@@ -168,14 +172,22 @@ impl GenerateAllCommand {
             project_config,
             platform: Some(platform),
             native_bindings,
+            async_delivery: false,
         }
     }
 
-    fn switches(&self) -> SwitchArgs {
+    pub(crate) fn with_async_delivery(self, async_delivery: bool) -> Self {
+        Self {
+            async_delivery,
+            ..self
+        }
+    }
+
+    pub(crate) fn switches(&self) -> SwitchArgs {
         let flavor = self.platform.as_ref().map_or(AbiFlavor::Jsi, |p| p.into());
         SwitchArgs {
             flavor,
-            ..Default::default()
+            async_delivery: self.async_delivery,
         }
     }
 
@@ -253,7 +265,7 @@ impl TryFrom<&GenerateAllArgs> for GenerateAllCommand {
         #[cfg(feature = "wasm")]
         anyhow::ensure!(
             !value.switches.async_delivery,
-            "`generate all` cannot generate async bindings; use `generate wasm2 bindings --async`"
+            "`generate all` cannot generate async bindings; use `generate wasm2 bindings --async` or `generate jsi2 all --async`"
         );
         let project_config = value.config.clone().try_into()?;
         let native_bindings = value.native_bindings;
@@ -285,5 +297,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("generate wasm2 bindings"), "{err}");
+        assert!(err.contains("generate jsi2 all --async"), "{err}");
     }
 }

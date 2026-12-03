@@ -140,7 +140,7 @@ pub(crate) struct TsCallable {
     /// `forceAsync` names this callable's owning type or function: give it an
     /// async signature over a synchronous FFI body.
     pub force_async: bool,
-    /// `asyncDelivery`: every call reaches the player over a port.
+    /// `asyncDelivery`: every call goes to a player that answers with promises.
     pub async_delivery: bool,
     /// The player runs the future poll loop, so an async call awaits one
     /// entry that resolves to the completed value.

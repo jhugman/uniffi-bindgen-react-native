@@ -6,6 +6,7 @@
 // To run:
 //   cargo test -p uniffi-fixture-coverall2 -- async_wasm
 //   cargo test -p uniffi-fixture-coverall2 -- async_napi
+//   cargo test -p uniffi-fixture-coverall2 -- async_jsi2
 
 import {
   identityArrayBuffer,

@@ -95,7 +95,7 @@ fn test_runner_command(
     let generated = fixture_dir.join("generated/jsi2");
     let _ = std::fs::remove_dir_all(&generated);
     let ts_dir = generated.join("ts");
-    generate_bindings(&cdylib_path, &lib_name, &ts_dir);
+    generate_bindings(&cdylib_path, &lib_name, &ts_dir, &[]);
     // The bundle is compiled with the host in it.
     if let Some(source) = host_module {
         conformance::write_host_module(&ts_dir, source);
@@ -104,19 +104,31 @@ fn test_runner_command(
     // Step 3: Compile + bundle the TypeScript (reuse the JSI bundling path).
     let bundle = typescript::prepare_for_jsi(test_script, &out_dir, Some(&ts_dir));
 
-    // Step 4: The test-runner, with the prebuilt player shim as the native lib.
+    // Step 4: The test-runner.
+    let lib_dir = cdylib_path.parent().expect("cdylib has a parent dir");
+    runner_command(&bundle, lib_dir)
+}
+
+/// The test-runner on `bundle`, with the prebuilt player shim as the native
+/// lib and `lib_dir` as where the shim finds the fixture's cdylib.
+pub(crate) fn runner_command(bundle: &Utf8Path, lib_dir: &Utf8Path) -> Command {
     let runner = paths::test_runner_binary();
     let mut cmd = Command::new(runner.as_str());
     cmd.arg(bundle.as_str())
         .arg(paths::jsi_player_shim_lib().as_str());
-    let lib_dir = cdylib_path.parent().expect("cdylib has a parent dir");
     cmd.env("UBRN_JSI_LIB_DIR", lib_dir.as_str());
     paths::add_hermes_dll_paths(&mut cmd);
     cmd
 }
 
-/// Generate player bindings via the CLI with the jsi2 flavor.
-fn generate_bindings(cdylib_path: &Utf8Path, lib_name: &str, ts_dir: &Utf8Path) {
+/// Generate player bindings via the CLI with the jsi2 flavor, passing
+/// `extra_args` (such as `--async`) to `generate jsi2 bindings`.
+pub(crate) fn generate_bindings(
+    cdylib_path: &Utf8Path,
+    lib_name: &str,
+    ts_dir: &Utf8Path,
+    extra_args: &[&str],
+) {
     // `--library` still points bindgen at the cdylib for its metadata; the
     // generated code names that one cdylib — every namespace in it, so its
     // uniffi statics are opened once — and the test-runner resolves the name
@@ -135,6 +147,7 @@ fn generate_bindings(cdylib_path: &Utf8Path, lib_name: &str, ts_dir: &Utf8Path) 
             .arg("--library")
             .arg("--ts-dir")
             .arg(ts_dir.as_str())
+            .args(extra_args)
             .arg(cdylib_path.as_str()),
     );
 }

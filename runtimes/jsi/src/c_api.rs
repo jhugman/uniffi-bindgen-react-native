@@ -1284,10 +1284,12 @@ pub unsafe extern "C" fn ubrn_jsi_futures_in_flight(m: *mut UbrnJsiModule) -> u6
 
 /// Queue `task(task_data)` on core's `ubrn-player` thread; see
 /// [`player_thread_schedule`]. A host passes this as its `schedule` to run its
-/// calls' polls and bodies off the JS thread.
+/// calls' polls and bodies off the JS thread, and the shim calls it directly to
+/// post calls under `asyncDelivery`, so that they share the player thread's
+/// FIFO.
 ///
 /// Safe and with a non-nullable `task` so that it has exactly the type of
-/// [`FutureScheduleFn`]: only core calls it, through a `UbrnFutureHost`.
+/// [`FutureScheduleFn`], which core calls it as through a `UbrnFutureHost`.
 #[no_mangle]
 pub extern "C" fn ubrn_jsi_player_thread_schedule(
     task: FutureTaskFn,

@@ -6,6 +6,7 @@
 // To run:
 //   cargo test -p uniffi-fixture-coverall -- async_wasm
 //   cargo test -p uniffi-fixture-coverall -- async_napi
+//   cargo test -p uniffi-fixture-coverall -- async_jsi2
 
 import "@/polyfills";
 import {

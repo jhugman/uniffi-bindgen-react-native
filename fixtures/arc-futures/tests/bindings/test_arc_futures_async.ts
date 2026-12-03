@@ -6,6 +6,7 @@
 // To run:
 //   cargo test -p uniffi-fixture-arc-futures -- async_wasm
 //   cargo test -p uniffi-fixture-arc-futures -- async_napi
+//   cargo test -p uniffi-fixture-arc-futures -- async_jsi2
 
 import {
   asyncCallback,
@@ -20,7 +21,9 @@ import { asyncTest, Asserts } from "@/asserts";
 import { uniffiForeignFutureHandleCount, UniffiThrownObject } from "@ubjs/core";
 import "@/polyfills";
 
-// The Rust future count is always 0 here: the player polls in the Worker.
+// No Rust future count: the player drives the poll loop (in the Worker, or in
+// core on AsyncJsi2), so it is always 0 here. Foreign futures live in this
+// runtime in every async flavour, so their count is a real check.
 function checkRemainingFutures(t: Asserts) {
   t.assertEqual(
     0,

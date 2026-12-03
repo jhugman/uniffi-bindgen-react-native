@@ -209,14 +209,16 @@ int ubrn_jsi_callback_arg_layout(UbrnJsiModule* m, const char* callback_name,
 //
 // Core runs an async function's poll loop, and so its body, on core's
 // `ubrn-player` thread: one per process, shared by every runtime and module.
-// The JS thread starts each future, calling the start export with
-// ubrn_jsi_call, and hands it to ubrn_jsi_future_drive with a host whose
-// schedule is ubrn_jsi_player_thread_schedule. The host hears back once through
-// on_complete, on the player thread, where it copies the result out and pushes
-// a lift onto a UbrnCompletionQueue. The queue calls drain_soon, on the player
-// thread, only when it goes from empty to non-empty, so a burst of completions
-// costs one JS task; the host then calls ubrn_jsi_completion_queue_drain on the
-// JS thread, which lifts the results into JS.
+// The shim starts each future, calling the start export with ubrn_jsi_call, and
+// hands it to ubrn_jsi_future_drive with a host whose schedule is
+// ubrn_jsi_player_thread_schedule: on the JS thread, or, for a module with
+// `asyncDelivery`, in a task it posts to the player thread. The host hears back
+// once through on_complete, on the player thread, where it copies the result
+// out and pushes a lift onto a UbrnCompletionQueue. The queue calls drain_soon,
+// on the player thread, only when it goes from empty to non-empty, so a burst
+// of completions costs one JS task; the host then calls
+// ubrn_jsi_completion_queue_drain on the JS thread, which lifts the results
+// into JS.
 //
 // No callback the host hands core may throw: schedule, on_complete, drain_soon
 // and each completion-queue task. Wrap each body in try { ... } catch (...) {}.

@@ -165,8 +165,9 @@ const {{ obj.obj_factory }}: UniffiObjectFactory<{{ obj.protocol_name }}> = (() 
     clonePointer(obj_: {{ obj.protocol_name }}): UniffiHandle {
         const pointer = this.pointer(obj_);
         {%- if module.async_delivery %}
-        // uniffi's clone returns the handle it was given and the port delivers
-        // in order, so the increment lands before the call that consumes it.
+        // uniffi's clone returns the handle it was given and the player
+        // delivers in order (a port, or the FIFO of jsi2's player thread), so
+        // the increment lands before the call that consumes it.
         uniffiIgnoreVoidResult(
             uniffiCaller.rustCallAsync(
                 /*caller:*/ (callStatus) => nativeModule().{{ obj.ffi_clone }}(pointer, callStatus),

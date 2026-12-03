@@ -57,6 +57,7 @@ impl Cmd {
                     Platform::Jsi2,
                     false,
                 )
+                .with_async_delivery(a.async_delivery)
                 .run()
             }
         }
@@ -120,6 +121,12 @@ pub(crate) struct BindingsArgs {
     /// with --lib-colocated or --lib-absolute.
     #[clap(long = "lib-node-triple")]
     pub(crate) lib_node_triple: bool,
+
+    /// Generate call bodies that `await` the player, which runs every call on
+    /// its own thread. Same as `asyncDelivery = true` in `uniffi.toml`; it
+    /// cannot turn that off.
+    #[clap(long = "async")]
+    pub(crate) async_delivery: bool,
 }
 
 impl BindingsArgs {
@@ -190,7 +197,7 @@ impl From<&BindingsArgs> for ubrn_bindgen::BindingsArgs {
         ubrn_bindgen::BindingsArgs::new(
             SwitchArgs {
                 flavor: AbiFlavor::Jsi2,
-                ..Default::default()
+                async_delivery: value.async_delivery,
             },
             value.source.clone(),
             OutputArgs::new(&value.ts_dir, &value.ts_dir, value.no_format),
@@ -205,6 +212,11 @@ pub(crate) struct GenerateAllArgs {
 
     /// The built library (any slice); bindgen reads uniffi's metadata from it.
     lib_file: Utf8PathBuf,
+
+    /// Generate bindings whose every call runs on the player thread: sets
+    /// `asyncDelivery` for every crate of the library.
+    #[clap(long = "async")]
+    pub(crate) async_delivery: bool,
 }
 
 /// The app must list the player itself (autolinking reads only the app's
@@ -554,6 +566,32 @@ mod tests {
             panic!("expected the bindings subcommand")
         };
         assert!(b.resolve_lib_resolution().is_err());
+    }
+
+    #[test]
+    fn async_flag_reaches_the_switches() {
+        let switches = |extra: &[&str]| {
+            let mut args = vec!["--ts-dir", "/tmp/ts", "--lib-name", "x"];
+            args.extend_from_slice(extra);
+            args.extend_from_slice(&["--library", "/tmp/foo.dylib"]);
+            let cli = parse(&args).expect("clap should accept");
+            let Cmd::Bindings(b) = cli.cmd else {
+                panic!("expected the bindings subcommand")
+            };
+            ubrn_bindgen::BindingsArgs::from(&b).switches()
+        };
+        assert!(switches(&["--async"]).async_delivery);
+        assert!(!switches(&[]).async_delivery);
+    }
+
+    #[test]
+    fn all_parses_async() {
+        let cli = TestCli::try_parse_from(["test", "all", "--async", "lib.a"])
+            .expect("clap should accept");
+        let Cmd::All(a) = cli.cmd else {
+            panic!("expected the all subcommand")
+        };
+        assert!(a.async_delivery);
     }
 
     #[test]

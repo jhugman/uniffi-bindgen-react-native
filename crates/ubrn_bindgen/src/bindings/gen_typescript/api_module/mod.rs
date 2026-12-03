@@ -42,7 +42,8 @@ pub(crate) struct TsApiModule {
     pub is_debug: bool,
     pub is_verbose: bool,
     pub supports_rust_backtrace: bool,
-    /// Every call reaches the player over a port, so the generated bodies await it.
+    /// Every call goes to a player that answers with promises, so the generated
+    /// bodies await it.
     pub async_delivery: bool,
     pub console_import: Option<String>,
     pub file_imports: Vec<TsFileImport>,
@@ -619,7 +620,7 @@ impl TsApiModule {
 
         module.exported_converters = acc.exported_converters;
 
-        validate_force_async(&module.type_definitions)?;
+        validate_force_async(&module.type_definitions, module.async_delivery)?;
 
         Ok(module)
     }
@@ -633,21 +634,39 @@ impl TsApiModule {
 /// has to widen the return value into an already-resolved promise. Here it would
 /// instead hand a promise to a synchronous vtable slot, which has no way to
 /// await it. So every method must be async in Rust already.
-pub(super) fn validate_force_async(type_definitions: &[TsTypeDefinition]) -> anyhow::Result<()> {
+///
+/// jsi2's `asyncDelivery` leans on this refusal for memory safety too. A sync
+/// callback writes its return on the JS thread while the player thread waits
+/// for it, and lowering a Rust object there posts its `clone` behind that
+/// wait: Rust would use the handle before the clone ran. An async callback's
+/// result is posted like the clone, and so lands after it.
+///
+/// `async_delivery` picks the wording: under it every type is forced, and
+/// there is no `forceAsync` list to take a name out of.
+pub(super) fn validate_force_async(
+    type_definitions: &[TsTypeDefinition],
+    async_delivery: bool,
+) -> anyhow::Result<()> {
     let mut blocks = Vec::new();
     for td in type_definitions {
         match td {
             TsTypeDefinition::CallbackInterface(cbi) if cbi.force_async => {
-                if let Some(block) =
-                    force_async_error_block("callback interface", &cbi.ts_name, &cbi.methods)
-                {
+                if let Some(block) = force_async_error_block(
+                    "callback interface",
+                    &cbi.ts_name,
+                    &cbi.methods,
+                    async_delivery,
+                ) {
                     blocks.push(block);
                 }
             }
             TsTypeDefinition::Object(o) if o.force_async && o.has_callback_interface => {
-                if let Some(block) =
-                    force_async_error_block("trait interface", &o.ts_name, &o.methods)
-                {
+                if let Some(block) = force_async_error_block(
+                    "trait interface",
+                    &o.ts_name,
+                    &o.methods,
+                    async_delivery,
+                ) {
                     blocks.push(block);
                 }
             }
@@ -662,7 +681,12 @@ pub(super) fn validate_force_async(type_definitions: &[TsTypeDefinition]) -> any
 }
 
 /// `Some(error)` when `methods` has any non-async member; `None` when all async.
-fn force_async_error_block(kind: &str, name: &str, methods: &[TsCallable]) -> Option<String> {
+fn force_async_error_block(
+    kind: &str,
+    name: &str,
+    methods: &[TsCallable],
+    async_delivery: bool,
+) -> Option<String> {
     let sync: Vec<&str> = methods
         .iter()
         .filter(|m| !m.is_ffi_async())
@@ -676,17 +700,27 @@ fn force_async_error_block(kind: &str, name: &str, methods: &[TsCallable]) -> Op
         .map(|m| format!("  - {m}"))
         .collect::<Vec<_>>()
         .join("\n");
-    Some(format!(
-        "forceAsync targets {kind} `{name}`, but these methods are synchronous:\n\
-         {list}\n\
-         A {kind} can only be forced async if every method is already async in Rust.\n\
-         Mark them `async fn` in the Rust trait, or remove `{name}` from forceAsync."
-    ))
+    Some(if async_delivery {
+        format!(
+            "asyncDelivery needs every method of {kind} `{name}` to be async in Rust, \
+             but these are synchronous:\n\
+             {list}\n\
+             Mark them `async fn` in the Rust trait."
+        )
+    } else {
+        format!(
+            "forceAsync targets {kind} `{name}`, but these methods are synchronous:\n\
+             {list}\n\
+             A {kind} can only be forced async if every method is already async in Rust.\n\
+             Mark them `async fn` in the Rust trait, or remove `{name}` from forceAsync."
+        )
+    })
 }
 
 #[cfg(test)]
 mod force_async_validation_tests {
     use super::*;
+    use crate::switches::SwitchArgs;
 
     pub(super) fn callable(name: &str, ffi_async: bool) -> TsCallable {
         TsCallable {
@@ -737,7 +771,7 @@ mod force_async_validation_tests {
             true,
             vec![callable("log", false), callable("flush", false)],
         )];
-        let err = validate_force_async(&defs).unwrap_err().to_string();
+        let err = validate_force_async(&defs, false).unwrap_err().to_string();
         assert!(
             err.contains("callback interface `Logger`"),
             "message: {err}"
@@ -753,7 +787,7 @@ mod force_async_validation_tests {
             false,
             vec![callable("log", false)],
         )];
-        assert!(validate_force_async(&defs).is_ok());
+        assert!(validate_force_async(&defs, false).is_ok());
     }
 
     #[test]
@@ -763,7 +797,36 @@ mod force_async_validation_tests {
             true,
             vec![callable("log", true), callable("flush", true)],
         )];
-        assert!(validate_force_async(&defs).is_ok());
+        assert!(validate_force_async(&defs, false).is_ok());
+    }
+
+    #[test]
+    fn async_delivery_rejects_a_sync_callback_method_on_jsi2() {
+        // Both halves together: `--async` forces every type, and a forced
+        // callback interface with a sync method is refused.
+        let mut config: Config = toml::from_str("").unwrap();
+        config
+            .apply_switches(&SwitchArgs {
+                flavor: AbiFlavor::Jsi2,
+                async_delivery: true,
+            })
+            .unwrap();
+        let defs = vec![callback_interface(
+            "Logger",
+            config.force_async.is_forced("Logger"),
+            vec![callable("log", false), callable("flush", true)],
+        )];
+        let err = validate_force_async(&defs, config.async_delivery)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("asyncDelivery needs every method of callback interface `Logger`"),
+            "message: {err}"
+        );
+        assert!(err.contains("- log"), "message: {err}");
+        assert!(!err.contains("- flush"), "message: {err}");
+        // Nothing to remove a name from when only `--async` was passed.
+        assert!(!err.contains("forceAsync"), "message: {err}");
     }
 }
 

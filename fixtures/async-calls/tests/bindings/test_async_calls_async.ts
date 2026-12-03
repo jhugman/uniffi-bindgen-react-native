@@ -6,6 +6,7 @@
 // To run:
 //   cargo test -p uniffi-fixture-async-calls -- async_wasm
 //   cargo test -p uniffi-fixture-async-calls -- async_napi
+//   cargo test -p uniffi-fixture-async-calls -- async_jsi2
 
 import {
   alwaysReady,
@@ -47,7 +48,9 @@ function cancellableDelayPromise(
 }
 
 function checkRemainingFutures(t: Asserts) {
-  // The Rust future handle count is always 0 here: the poll loop runs in the Worker.
+  // No Rust future count: the player drives the poll loop (in the Worker, or in
+  // core on AsyncJsi2), so it is always 0 here. Foreign futures live in this
+  // runtime in every async flavour, so their count is a real check.
   t.assertEqual(
     0,
     uniffiForeignFutureHandleCount(),

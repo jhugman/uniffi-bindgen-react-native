@@ -16,4 +16,5 @@ export const TODO: TodoList = {
   jsi2: {},
   "async-wasm": {},
   "async-napi": {},
+  "async-jsi2": {},
 };

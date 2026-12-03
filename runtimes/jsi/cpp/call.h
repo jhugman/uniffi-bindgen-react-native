@@ -44,6 +44,14 @@ struct MarshalledArgs {
   std::vector<std::vector<uint8_t>> backing;
   std::vector<const void *> ptrs;
   std::vector<size_t> sizes;
+
+  // Move-only: `ptrs` points into `backing`, so a copy's pointers would read
+  // the original's storage, which a posted call outlives.
+  MarshalledArgs() = default;
+  MarshalledArgs(MarshalledArgs &&) = default;
+  MarshalledArgs &operator=(MarshalledArgs &&) = default;
+  MarshalledArgs(const MarshalledArgs &) = delete;
+  MarshalledArgs &operator=(const MarshalledArgs &) = delete;
 };
 
 // Marshal the first `info.args.size()` JS values. The caller has already

@@ -32,7 +32,9 @@ together: bindings generated for this release against an older
 ### Where async work runs
 
 Async functions run their Rust code on one native thread, `ubrn-player`, which
-every library in the app shares. Sync calls still run on the JS thread.
+every library in the app shares. Sync calls still run on the JS thread, unless
+you generate with `--async`; see
+[below](#every-call-off-the-js-thread-asyncdelivery).
 
 An async call settles after a hop to that thread and back. On Android that
 costs about 0.2 ms: measured on a Pixel 9a with React Native 0.88, a call that
@@ -61,9 +63,103 @@ an object, a record or a list, fails as a throwing callback does; after that, a
 body still running from the old runtime can reach the new one. So an async body should reach its next
 `await` promptly after a callback returns, and must not loop on callbacks.
 
-For library authors: async bodies run on a thread that is not the JS thread, so
-state that a sync call keeps in a thread-local is not visible to them, and on
-Android that thread is not attached to the JVM.
+For library authors: async bodies run on a thread that is not the JS thread,
+and under `asyncDelivery` so does every call: sync exports, constructors,
+`clone` and `free` included. State that code on the JS thread keeps in a
+thread-local is not visible there, and on Android that thread is not attached
+to the JVM.
+
+### Every call off the JS thread: `asyncDelivery`
+
+Pass `--async` to `ubrn build jsi2 <platform> --and-generate` or
+`ubrn generate jsi2 all`, or set `asyncDelivery = true` in each crate's own
+`uniffi.toml` (see [`asyncDelivery`](uniffi-toml.md#calling-the-player-asynchronously)).
+Then await `uniffiInitAsync()` before your app's first call:
+
+```ts
+import { uniffiInitAsync } from "my-rust-lib";
+await uniffiInitAsync();
+```
+
+A call made before `uniffiInitAsync()` throws.
+
+Every call, `clone` and `free` included, then runs on the `ubrn-player`
+thread, in the order you made it. Buffer allocation and string conversion stay
+on the JS thread. Calls run in order, but Promises from different namespaces
+may settle in either order. There is still no ordering between an async call's
+body and the calls after it.
+
+Every call now pays the hop an async call pays. With React Native 0.88, a
+trivial sync call takes about 0.2 ms on a Pixel 9a, against about 0.01 ms under
+`forceAsync`, and about 14 µs on an iPhone 15, against 4 µs.
+
+Every crate of the library sets `asyncDelivery`, or none does. Generation
+fails otherwise, and names the crates without it.
+
+The rule below is for whoever passes `--async` and owns or wraps the Rust. App
+code that calls the generated API cannot break it, because JS never blocks the
+player thread. But an ordinary sequence of calls can trigger a library that
+does.
+
+One rule: nothing that runs on the player thread may block on a lock, a channel
+or a future that an async call's body or a JS async callback must advance. Both
+run on the player thread, so the wait deadlocks it, and a reload does not free
+it. Make the export async and `await`, or spawn the work onto your own runtime.
+
+This is stricter than `forceAsync`. A foreign future's `complete`, which hands a
+JS async callback's result to Rust, now waits its turn on the player thread
+too. So these worked under `forceAsync` and now deadlock:
+
+- any wait on the player thread whose release needs a JS async callback to
+  finish, whether the waiter is a sync export or an async body:
+  `block_on(listener.on_event())` in a body, or a body that blocks on a lock
+  while another thread holds it across a JS async callback;
+- a sync export that blocking-locks state that an async export holds across
+  any `.await`. Say an async `update()` holds a `tokio::sync::Mutex` across a
+  network call, and a sync `get()` calls `blocking_lock()` on it. An app that
+  calls `update()` and then `get()` without awaiting hangs the player thread:
+  `get()` waits for the lock, and `update()`'s next poll is queued behind
+  `get()`.
+
+What `asyncDelivery` does fix is a lock held only across a callback's start,
+since JS is now free to start it. A sync export that blocks for long now
+delays every async call, not only JS. Callbacks still block the player thread
+until JS has started them.
+
+An abort stops a call at its next `.await`, not before it starts: a call
+aborted while it waits on a busy player thread still runs its body up to its
+first `.await`.
+
+On a reload, a call already running finishes and its result is dropped.
+Exports, clones and frees still queued when the runtime is torn down do not
+run, and the objects they would have freed leak with the old runtime. A JS
+async callback's result that was already sent still reaches Rust. On Android
+the runtime is torn down after React Native has destroyed it, so calls queued
+just before a reload may still run; their results are dropped.
+
+#### Moving from `forceAsync`
+
+1. Replace `forceAsync = true` with `--async` on every command that generates
+   (`ubrn build jsi2 <platform> --and-generate`, `ubrn generate jsi2 all`), or
+   with `asyncDelivery = true` in every crate's `uniffi.toml`.
+2. Await `uniffiInitAsync()` before your app's first call.
+3. Regenerate, and upgrade `@ubjs/react-native` to this release with the
+   regenerated bindings. An older `@ubjs/react-native` ignores `asyncDelivery`,
+   so `uniffiInitAsync()` rejects with `IncompatiblePlayer`.
+
+The generated API does not change. Then check five things:
+
+- every method of a callback interface or foreign trait is `async fn` in Rust.
+  `forceAsync = true` already needed this; a `forceAsync` list, or none, did
+  not, and generation now fails and names the sync methods;
+- nothing on the player thread waits for a JS async callback;
+- no sync export `block_on`s, or blocking-locks, state that an async export
+  holds across an `.await`;
+- no async body blocks on a lock or channel that another thread holds across a
+  JS async callback (under `forceAsync` this worked, because JS called
+  `complete` itself);
+- no sync export depends on running on the JS thread: thread-local state it
+  shares with code that runs there, or JNI without attaching the thread.
 
 ## For library authors
 
@@ -109,6 +205,10 @@ ubrn build jsi2 ios --and-generate                # ios/<name>.xcframework of <n
 ubrn generate jsi2 all target/debug/lib<name>.dylib   # the TypeScript and packaging only
 ```
 
+If `--async` is how your library gets `asyncDelivery`, pass it on every
+rebuild: `ubrn build jsi2 ios --and-generate --async`. Without it,
+`--and-generate` regenerates synchronous bindings.
+
 `<name>` is your crate's cdylib name, what cargo puts in `lib<name>.dylib`.
 Every module of the library opens the library by that name; the player maps
 it to `lib<name>.so` on Android and the embedded `<name>.framework` on iOS.
@@ -117,7 +217,7 @@ it to `lib<name>.so` on Android and the embedded `<name>.framework` on iOS.
 
 | file | |
 | --- | --- |
-| `src/index.tsx` | imports `@ubjs/react-native` first, guards its absence, re-exports and initialises each module |
+| `src/index.tsx` | imports `@ubjs/react-native` first, guards its absence, re-exports and initialises each module (under `asyncDelivery`, `uniffiInitAsync()` initialises them) |
 | `src/generated/*.ts` | the bindings |
 | `<Name>.podspec` | vendors `ios/<name>.xcframework`, depends on `UbjsReactNative` |
 | `android/build.gradle`, `android/src/main/AndroidManifest.xml` | package `jniLibs`; depend on `:ubjs_react-native` |

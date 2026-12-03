@@ -23,8 +23,8 @@ export type UniffiRustCallStatus = {
 /**
  * Drop the result of a call nothing is waiting on.
  *
- * A player over a port answers even a void call with a promise; a closed
- * channel rejects it, and nothing else would hear it.
+ * A player that answers with promises answers even a void call with one; a
+ * rejection (a closed channel, a failed call) has no other listener.
  */
 export function uniffiIgnoreVoidResult(
   result: unknown,
@@ -81,9 +81,9 @@ export class UniffiRustCaller<Status extends UniffiRustCallStatus> {
     return returnedVal;
   }
 
-  // The async twins exist for players that answer over a message port: the
-  // status object is filled in when the reply lands, so it is checked after
-  // the caller's promise resolves rather than after it returns.
+  // The async twins exist for players that answer with promises: the status
+  // object is filled in when the reply lands, so it is checked after the
+  // caller's promise resolves rather than after it returns.
   rustCallAsync<T>(
     caller: AsyncRustCallFn<Status, T>,
     liftString: StringLifter = emptyStringLifter,

@@ -41,6 +41,11 @@ pub(crate) struct Jsi2IosBuildArgs {
 
     #[clap(flatten)]
     pub(crate) common_args: CommonBuildArgs,
+
+    /// Generate bindings whose every call runs on the player thread (sets
+    /// `asyncDelivery` for every crate); needs `--and-generate`.
+    #[clap(long = "async", requires = "and_generate")]
+    pub(crate) async_delivery: bool,
 }
 
 impl Jsi2IosBuildArgs {

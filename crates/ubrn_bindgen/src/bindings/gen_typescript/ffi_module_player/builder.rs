@@ -118,6 +118,7 @@ impl PlayerFfiModule {
             names_future_family,
             installs_string_helpers,
             &async_entries,
+            config.async_delivery,
         );
 
         Self {
@@ -266,6 +267,7 @@ impl PlayerFfiModule {
         names_future_family: bool,
         installs_string_helpers: bool,
         async_entries: &HashMap<String, AsyncEntry>,
+        async_delivery: bool,
     ) -> TsFfiModule {
         use heck::ToUpperCamelCase;
         let module_name = format!("Native{}", namespace.name.to_upper_camel_case());
@@ -292,6 +294,7 @@ impl PlayerFfiModule {
                     functions.push(Self::map_ffi_function_for_player(
                         func,
                         async_entries.get(&func.name.0),
+                        async_delivery,
                     ));
                 }
             }
@@ -310,9 +313,11 @@ impl PlayerFfiModule {
         }
     }
 
+    /// Under `asyncDelivery` the player answers every export with a Promise.
     fn map_ffi_function_for_player(
         func: &general::FfiFunction,
         async_entry: Option<&AsyncEntry>,
+        async_delivery: bool,
     ) -> FfiFunctionDecl {
         let mut arguments: Vec<FfiArgDecl> = func
             .arguments
@@ -361,7 +366,7 @@ impl PlayerFfiModule {
             name: func.name.0.clone(),
             arguments,
             return_type,
-            returns_promise: false,
+            returns_promise: async_delivery,
         }
     }
 }
@@ -428,7 +433,8 @@ mod tests {
         };
         let entries = async_entries(&[start.clone().into(), complete.into()]);
 
-        let decl = PlayerFfiModule::map_ffi_function_for_player(&start, entries.get(&start.name.0));
+        let decl =
+            PlayerFfiModule::map_ffi_function_for_player(&start, entries.get(&start.name.0), false);
         let args: Vec<_> = decl
             .arguments
             .iter()
@@ -630,5 +636,123 @@ mod tests {
             .map(|f| (f.name.as_str(), f.returns_promise))
             .collect();
         assert_eq!(typed, [("uniffi_x_fn_func_sleep", true)]);
+    }
+
+    /// [`namespace_with_one_async_function`] plus a sync export with a status
+    /// and an object's `free`, so the async export, a Promise in every mode, is
+    /// not the only one.
+    fn namespace_with_sync_and_async_functions() -> general::Namespace {
+        let mut namespace = namespace_with_one_async_function();
+        let add = general::FfiFunction {
+            name: general::RustFfiFunctionName("uniffi_x_fn_func_add".into()),
+            arguments: vec![general::FfiArgument::new("a", general::FfiType::UInt32)],
+            return_type: general::FfiReturnType {
+                ty: Some(general::FfiType::UInt32.into()),
+            },
+            has_rust_call_status_arg: true,
+            kind: general::FfiFunctionKind::Scaffolding,
+            ..Default::default()
+        };
+        let free = general::FfiFunction {
+            name: general::RustFfiFunctionName("uniffi_x_fn_free_thing".into()),
+            arguments: vec![general::FfiArgument::new(
+                "handle",
+                general::FfiType::Handle(general::HandleKind::StructInterface {
+                    namespace: "x".into(),
+                    interface_name: "Thing".into(),
+                }),
+            )],
+            return_type: general::FfiReturnType { ty: None },
+            has_rust_call_status_arg: true,
+            kind: general::FfiFunctionKind::ObjectFree,
+            ..Default::default()
+        };
+        namespace.ffi_definitions.extend([add.into(), free.into()]);
+        namespace
+    }
+
+    fn typed_promises(flavor: crate::AbiFlavor, async_delivery: bool) -> Vec<(String, bool)> {
+        let config = TsConfig {
+            async_delivery,
+            ..Default::default()
+        };
+        PlayerFfiModule::from_general(
+            &namespace_with_sync_and_async_functions(),
+            &config,
+            &flavor,
+            "x".into(),
+            None,
+        )
+        .typed_functions
+        .into_iter()
+        .map(|f| (f.name, f.returns_promise))
+        .collect()
+    }
+
+    fn is_string_helper(name: &str) -> bool {
+        name.starts_with("ubrn_uniffi_internal_fn_func_ffi__")
+    }
+
+    /// The template tests render a hand-built module, and strict tsc accepts
+    /// `await` on a plain value, so only these catch a builder that types the
+    /// wrong functions as Promises.
+    #[test]
+    fn under_async_delivery_every_export_is_a_promise_but_no_string_helper() {
+        let typed = typed_promises(crate::AbiFlavor::Jsi2, true);
+        let exports: Vec<_> = typed
+            .iter()
+            .filter(|(name, _)| !is_string_helper(name))
+            .map(|(name, promise)| (name.as_str(), *promise))
+            .collect();
+        assert_eq!(
+            exports,
+            [
+                ("uniffi_x_fn_func_sleep", true),
+                ("uniffi_x_fn_func_add", true),
+                ("uniffi_x_fn_free_thing", true),
+            ]
+        );
+        let helpers: Vec<_> = typed
+            .iter()
+            .filter(|(name, _)| is_string_helper(name))
+            .collect();
+        assert_eq!(helpers.len(), 4, "jsi2 installs four string helpers");
+        assert!(
+            helpers.iter().all(|(_, promise)| !promise),
+            "the string helpers stay synchronous: {helpers:?}"
+        );
+    }
+
+    #[test]
+    fn without_async_delivery_only_the_async_export_is_a_promise() {
+        let typed = typed_promises(crate::AbiFlavor::Jsi2, false);
+        let promises: Vec<_> = typed
+            .iter()
+            .filter(|(_, promise)| *promise)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(promises, ["uniffi_x_fn_func_sleep"]);
+        assert!(typed.iter().any(|(name, _)| name == "uniffi_x_fn_func_add"));
+        assert!(typed
+            .iter()
+            .any(|(name, _)| name == "uniffi_x_fn_free_thing"));
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn wasm2_under_async_delivery_every_export_is_a_promise() {
+        let typed = typed_promises(crate::AbiFlavor::Wasm2, true);
+        let exports: Vec<_> = typed
+            .iter()
+            .map(|(name, promise)| (name.as_str(), *promise))
+            .collect();
+        assert_eq!(
+            exports,
+            [
+                ("uniffi_x_fn_func_sleep", true),
+                ("uniffi_x_fn_func_add", true),
+                ("uniffi_x_fn_free_thing", true),
+            ]
+        );
     }
 }

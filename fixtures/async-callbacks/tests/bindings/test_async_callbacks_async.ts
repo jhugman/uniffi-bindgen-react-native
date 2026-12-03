@@ -6,13 +6,17 @@
 // To run:
 //   cargo test -p uniffi-fixture-async-callbacks -- async_wasm
 //   cargo test -p uniffi-fixture-async-callbacks -- async_napi
+//   cargo test -p uniffi-fixture-async-callbacks -- async_jsi2
 
 import {
   asStringUsingTrait,
+  AsyncListener,
   AsyncParser,
   cancelDelayUsingTrait,
   delayUsingTrait,
+  notifyThenReturn,
   ParserError,
+  recordProgress,
   tryDelayUsingTrait,
   tryFromStringUsingTrait,
 } from "@/generated/async_callbacks";
@@ -38,7 +42,9 @@ function cancellableDelayPromise(
 }
 
 function checkRemainingFutures(t: Asserts) {
-  // The Rust future handle count is always 0 here: the poll loop runs in the Worker.
+  // No Rust future count: the player drives the poll loop (in the Worker, or in
+  // core on AsyncJsi2), so it is always 0 here. Foreign futures live in this
+  // runtime in every async flavour, so their count is a real check.
   t.assertEqual(
     0,
     uniffiForeignFutureHandleCount(),
@@ -207,8 +213,8 @@ function checkRemainingFutures(t: Asserts) {
       "Delay should have been cancelled",
     );
 
-    // Rust aborts after 1 ms, and the Worker may still hold the foreign
-    // future's free when the outer result arrives, so wait for it to land.
+    // Rust aborts after 1 ms, and the foreign future's free may still be on its
+    // way to this thread when the outer result arrives, so wait for it to land.
     for (let i = 0; i < 20 && uniffiForeignFutureHandleCount() !== 0; i++) {
       await delayPromise(10);
     }
@@ -217,4 +223,30 @@ function checkRemainingFutures(t: Asserts) {
     checkRemainingFutures(t);
     t.end();
   });
+
+  // The listener's effects, its pushes and a call it posts, land in JS order
+  // and before the body resumes, on every async flavour. On AsyncJsi2 the
+  // posted `complete` queues behind the listener's `recordProgress()` on the
+  // player thread; over a port the port keeps the order.
+  await asyncTest(
+    "a listener's effects land before the call that made it settles",
+    async (t) => {
+      const seen: string[] = [];
+      const listener: AsyncListener = {
+        async onProgress(value: number): Promise<void> {
+          seen.push(`p${value}`);
+          recordProgress();
+        },
+        async onEvent(value: number): Promise<number> {
+          seen.push(`e${value}`);
+          return value * 10;
+        },
+      };
+      const out = await notifyThenReturn(listener, 5);
+      t.assertEqual(seen.join(" "), "p1 e1 p2 e2 p3 e3 p4 e4 p5 e5");
+      t.assertEqual(out.replySum, 150);
+      t.assertEqual(out.progressLagged, 0, "a posted call landed late");
+      t.end();
+    },
+  );
 })();

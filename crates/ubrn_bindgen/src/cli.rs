@@ -191,6 +191,21 @@ impl BindingsArgs {
         let initial_root = pipeline_loader.load_pipeline_initial_root(&source_path, metadata)?;
         let general_root = general::pipeline("react-native").execute(initial_root)?;
 
+        // Before the first file is written: a refusal must not leave a new set
+        // of tables beside the previous `index.ts`.
+        let crate_delivery = general_root
+            .namespaces
+            .values()
+            .map(|namespace| {
+                // By crate, since `uniffi.toml` is per crate.
+                Ok((
+                    namespace.crate_name.as_str(),
+                    ts_config_for(namespace, &switches)?.async_delivery,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let async_delivery = fold_async_delivery(&switches.flavor, crate_delivery)?;
+
         generate_ffi_from_pipeline(
             &general_root,
             &switches,
@@ -199,7 +214,14 @@ impl BindingsArgs {
         )?;
         let modules = generate_api_from_pipeline(&general_root, &switches, &ts_dir)?;
         if switches.flavor.supports_index_ts_at_generation() {
-            generate_index_from_modules(&modules, &general_root, &switches, &ts_dir, &source_path)?;
+            generate_index_from_modules(
+                &modules,
+                &general_root,
+                &switches,
+                async_delivery,
+                &ts_dir,
+                &source_path,
+            )?;
         }
         if !out.no_format {
             gen_typescript::format_directory(&ts_dir)?;
@@ -266,10 +288,49 @@ fn generate_api_from_pipeline(
     Ok(modules)
 }
 
+/// Whether a library under `asyncDelivery` in every namespace gets wasm2's
+/// port entry. jsi2's player is in-process, and the entry would import
+/// `@ubjs/worker` and exports jsi2's tables do not have.
+fn writes_port_entry(flavor: &AbiFlavor, all_async_delivery: bool) -> bool {
+    all_async_delivery && flavor.is_wasm2()
+}
+
+/// Folds each namespace's `asyncDelivery` into `(any, all)`.
+///
+/// `any` decides whether the index awaits `initialize()`; awaiting a
+/// synchronous namespace's void `initialize()` is harmless. `all` decides
+/// only whether wasm2 writes its port entry ([`writes_port_entry`]). jsi2
+/// refuses `any` without `all`: a synchronous namespace's call could use
+/// another namespace's object whose posted clone has not landed.
+fn fold_async_delivery<'a>(
+    flavor: &AbiFlavor,
+    crates: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Result<(bool, bool)> {
+    let mut any = false;
+    let mut without = Vec::new();
+    for (name, async_delivery) in crates {
+        any |= async_delivery;
+        if !async_delivery {
+            without.push(format!("`{name}`"));
+        }
+    }
+    let all = any && without.is_empty();
+    if matches!(flavor, AbiFlavor::Jsi2) && any && !all {
+        anyhow::bail!(
+            "jsi2 needs asyncDelivery in every crate of the library or in none, \
+            because a synchronous call could use an object whose posted clone has not landed; \
+            it is missing from {}. Set it in each crate's uniffi.toml, or pass --async",
+            without.join(", ")
+        );
+    }
+    Ok((any, all))
+}
+
 fn generate_index_from_modules(
     modules: &[ModuleMetadata],
     general_root: &general::Root,
     switches: &SwitchArgs,
+    (async_delivery, all_async_delivery): (bool, bool),
     ts_dir: &Utf8Path,
     source_path: &Utf8Path,
 ) -> Result<()> {
@@ -287,15 +348,9 @@ fn generate_index_from_modules(
     let has_wasm_bindgen_glue = false;
     // Only when every namespace opts in; the index re-exports all of them.
     let mut strict_type_checking = !general_root.namespaces.is_empty();
-    // One namespace is enough: awaiting a sync namespace's void `initialize()` is harmless.
-    let mut async_delivery = false;
-    // Every namespace, to sit behind a port: a sync namespace's calls would get promises.
-    let mut all_async_delivery = !general_root.namespaces.is_empty();
     for namespace in general_root.namespaces.values() {
         let config = ts_config_for(namespace, switches)?;
         strict_type_checking &= config.strict_type_checking;
-        async_delivery |= config.async_delivery;
-        all_async_delivery &= config.async_delivery;
     }
     let code = gen_typescript::generate_index_code(
         modules.to_vec(),
@@ -307,7 +362,7 @@ fn generate_index_from_modules(
     )?;
     let path = ts_dir.join("index.ts");
     ubrn_common::write_file(path, code)?;
-    if all_async_delivery {
+    if writes_port_entry(&switches.flavor, all_async_delivery) {
         for (name, code) in
             gen_typescript::generate_async_index_code(modules.to_vec(), strict_type_checking)?
         {
@@ -447,5 +502,50 @@ fn parse_rust_config(_ci: &ComponentInterface, toml: toml::Value) -> Result<gen_
     match value {
         Some(v) => Ok(v.clone().try_into()?),
         None => Ok(Default::default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_entry_is_wasm2_only() {
+        assert!(!writes_port_entry(&AbiFlavor::Jsi2, true));
+        assert!(!writes_port_entry(&AbiFlavor::Napi, true));
+        #[cfg(feature = "wasm")]
+        {
+            assert!(writes_port_entry(&AbiFlavor::Wasm2, true));
+            assert!(!writes_port_entry(&AbiFlavor::Wasm2, false));
+        }
+    }
+
+    #[test]
+    fn jsi2_refuses_mixed_async_delivery() {
+        let err = fold_async_delivery(&AbiFlavor::Jsi2, [("a", true), ("b", false)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("asyncDelivery"), "{err}");
+        assert!(err.contains("`b`"), "{err}");
+        assert!(!err.contains("`a`"), "{err}");
+
+        assert_eq!(
+            fold_async_delivery(&AbiFlavor::Jsi2, [("a", true), ("b", true)]).unwrap(),
+            (true, true)
+        );
+        assert_eq!(
+            fold_async_delivery(&AbiFlavor::Jsi2, [("a", false)]).unwrap(),
+            (false, false)
+        );
+        assert_eq!(
+            fold_async_delivery(&AbiFlavor::Jsi2, []).unwrap(),
+            (false, false)
+        );
+        // Only jsi2 refuses: napi rejects asyncDelivery itself, and wasm2's
+        // mixed case is still allowed.
+        assert_eq!(
+            fold_async_delivery(&AbiFlavor::Napi, [("a", true), ("b", false)]).unwrap(),
+            (true, false)
+        );
     }
 }

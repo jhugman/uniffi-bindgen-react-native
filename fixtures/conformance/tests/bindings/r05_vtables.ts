@@ -5,9 +5,10 @@
  */
 
 // Rung 5: vtables. The traits have no methods, so the only traffic through a
-// vtable is clone and free. On the sync profile Rust's clone calls the case's
-// clone; on the async profile the receiver keeps the reference count and
-// answers clone itself, forwarding only a handle's last free.
+// vtable is clone and free. On a player called directly, whichever its
+// profile, Rust's clone calls the case's clone; on a channel the receiver
+// keeps the reference count and answers clone itself, forwarding only a
+// handle's last free.
 import { defineCase, runRung } from "@/conformance";
 import type { CaseContext } from "@/conformance";
 import { Handles, guard, same, sameList } from "@/conformance-support";
@@ -118,10 +119,10 @@ defineCase({
   leakCheck: true,
   async run(t) {
     const end = await begin(t, TOKEN);
-    const sync = t.profile === "sync";
+    const direct = !t.has("channel");
     const h = tokens.insert("token");
     const e = await t.call<bigint>(fn("r05_echo"), h);
-    if (sync) {
+    if (direct) {
       sameList(t, tokenClones, [h], "clones");
       t.assert.assertTrue(e !== h, "clone mints a new handle");
       t.assert.assertTrue(
@@ -138,7 +139,7 @@ defineCase({
     same(t, await t.call<number>(fn("r05_held")), 1, "held");
     await t.call(fn("r05_release"));
     same(t, await t.call<number>(fn("r05_held")), 0, "held after release");
-    sameList(t, tokenFrees, sync ? [h, e] : [e], "frees after release");
+    sameList(t, tokenFrees, direct ? [h, e] : [e], "frees after release");
     end();
   },
 });
@@ -150,7 +151,7 @@ defineCase({
   needs: [],
   async run(t) {
     const end = await begin(t, TOKEN);
-    const sync = t.profile === "sync";
+    const direct = !t.has("channel");
     // 0xB400000000001001: odd, top bit set, above 2^53, the shape of an
     // Android tagged pointer.
     const H = BigInt("12970366926827032577");
@@ -159,7 +160,7 @@ defineCase({
       script.cloneAs = H2;
       tokens.insert("token", H);
       const e = await t.call<bigint>(fn("r05_echo"), H);
-      if (sync) {
+      if (direct) {
         sameList(t, tokenClones, [H], "clones");
         same(t, e, H2, "echoed handle");
         sameList(t, tokenFrees, [H], "frees after echo");
@@ -168,7 +169,7 @@ defineCase({
         sameList(t, tokenClones, [], "clones");
       }
       await t.call(fn("r05_drop"), e);
-      sameList(t, tokenFrees, sync ? [H, H2] : [H], "frees after drop");
+      sameList(t, tokenFrees, direct ? [H, H2] : [H], "frees after drop");
     } finally {
       script.cloneAs = undefined;
     }
@@ -183,7 +184,7 @@ defineCase({
   needs: [],
   async run(t) {
     const end = await begin(t, TOKEN, PROBE);
-    const sync = t.profile === "sync";
+    const direct = !t.has("channel");
     const n = tokens.insert("token");
     probes.insert("probe", n);
     await t.call(fn("r05_hold"), n);
@@ -194,7 +195,7 @@ defineCase({
     sameList(t, tokenFrees, [], "token frees after the probe drop");
     await t.call(fn("r05_release"));
     await t.call(fn("r05_drop"), e);
-    sameList(t, tokenFrees, sync ? [n, e] : [n], "token frees");
+    sameList(t, tokenFrees, direct ? [n, e] : [n], "token frees");
     end();
   },
 });

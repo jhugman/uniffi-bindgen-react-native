@@ -8,6 +8,7 @@ mod paths;
 pub mod typescript;
 
 pub mod async_electron;
+pub mod async_jsi2;
 pub mod async_napi;
 pub mod async_wasm;
 pub mod conformance;
@@ -22,9 +23,11 @@ pub mod wasm2;
 /// (Node.js), Napi (Node.js N-API), Wasm2 (player-based WASM), AsyncWasm
 /// (Wasm2 player behind a `@ubjs/worker` receiver, driven over a node
 /// `MessageChannel` with `--async` bindings), AsyncNapi (as AsyncWasm, with
-/// the Napi player and the native library behind the receiver), or
+/// the Napi player and the native library behind the receiver),
 /// AsyncElectron (as AsyncNapi, through `@ubjs/electron`: the script in a
-/// sandboxed page, the player in a utility process).
+/// sandboxed page, the player in a utility process), or AsyncJsi2 (Jsi2 with
+/// `--async` bindings, on the same Hermes test-runner: every call runs on the
+/// player thread).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavor {
     Jsi,
@@ -35,6 +38,7 @@ pub enum Flavor {
     AsyncWasm,
     AsyncNapi,
     AsyncElectron,
+    AsyncJsi2,
 }
 
 impl Flavor {
@@ -48,13 +52,17 @@ impl Flavor {
             Flavor::AsyncWasm => "async-wasm",
             Flavor::AsyncNapi => "async-napi",
             Flavor::AsyncElectron => "async-electron",
+            Flavor::AsyncJsi2 => "async-jsi2",
         }
     }
 
-    /// The `generate wasm2 bindings` switches this flavor asks for.
+    /// The `generate wasm2 bindings` or `generate jsi2 bindings` switches
+    /// this flavor asks for.
     pub fn bindgen_args(&self) -> &'static [&'static str] {
         match self {
-            Flavor::AsyncWasm | Flavor::AsyncNapi | Flavor::AsyncElectron => &["--async"],
+            Flavor::AsyncWasm | Flavor::AsyncNapi | Flavor::AsyncElectron | Flavor::AsyncJsi2 => {
+                &["--async"]
+            }
             _ => &[],
         }
     }

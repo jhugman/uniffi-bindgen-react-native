@@ -116,6 +116,21 @@ buildModuleObject(jsi::Runtime &rt, UbrnJsiModule *handle,
       mod.setProperty(rt, info.name.c_str(), entry);
       continue;
     }
+    if (cbInfo->asyncDelivery) {
+      // `(...args, status?) => Promise`: the call runs on the player thread,
+      // after every call JS made before it.
+      auto entry = jsi::Function::createFromHostFunction(
+          rt, jsi::PropNameID::forUtf8(rt, info.name),
+          (unsigned)info.args.size() + (info.hasRcs ? 1 : 0),
+          [handle, info, cbInfo, root](jsi::Runtime &rt, const jsi::Value &,
+                                       const jsi::Value *args,
+                                       size_t count) -> jsi::Value {
+            return ubrn_futures::postCall(rt, handle, info, *cbInfo,
+                                          cbInfo->futureHost, args, count);
+          });
+      mod.setProperty(rt, info.name.c_str(), entry);
+      continue;
+    }
     auto hostFn = jsi::Function::createFromHostFunction(
         rt, jsi::PropNameID::forUtf8(rt, info.name),
         (unsigned)info.args.size() + (info.hasRcs ? 1 : 0),
@@ -230,6 +245,24 @@ buildModuleObject(jsi::Runtime &rt, UbrnJsiModule *handle,
                    size_t) -> jsi::Value {
             return jsi::Value((double)ubrn_jsi_futures_in_flight(handle));
           }));
+
+  // $uniffiPostedLive() -> posted calls' task structs and completions not yet
+  // freed, across the whole process.
+  //
+  // Diagnostic only, like $uniffiFuturesInFlight, which never counts a posted
+  // call. A posted task frees its own struct before it queues its lift, and the
+  // drain frees each completion before it returns, so once JS has seen a
+  // call's result the count no longer includes it, and a return to a starting
+  // value is exact. One path keeps it raised for good: a lift queued just
+  // before its runtime's abort, whose drain then never runs, stays in the dead
+  // runtime's queue.
+  mod.setProperty(rt, "$uniffiPostedLive",
+                  jsi::Function::createFromHostFunction(
+                      rt, jsi::PropNameID::forUtf8(rt, "$uniffiPostedLive"), 0,
+                      [](jsi::Runtime &, const jsi::Value &, const jsi::Value *,
+                         size_t) -> jsi::Value {
+                        return jsi::Value((double)ubrn_futures::postedLive());
+                      }));
 
   // rustbuffer_free(view) — the RustOwnedBuffer destructor frees the underlying
   // allocation on GC, so this is a no-op. Codegen calls it eagerly in a
@@ -788,10 +821,16 @@ jsi::Value makeRegister(jsi::Runtime &rt, std::string libPath,
         cbInfo->module = handle;
         cbInfo->bindRuntime(root->callInvoker(), root->jsThreadId());
         root->addModule(cbInfo);
+        // Absent in tables from bindings without asyncDelivery.
+        if (defs.hasProperty(rt, "asyncDelivery")) {
+          auto flag = defs.getProperty(rt, "asyncDelivery");
+          cbInfo->asyncDelivery = flag.isBool() && flag.getBool();
+        }
         // After addModule, because making the host can throw, and a module
         // core accepted must already have the root that disarms it. After
         // bindRuntime, because the host copies the invoker and the abort state.
-        if (!asyncSpecs.empty()) {
+        // Posted calls settle through the host's completion queue too.
+        if (!asyncSpecs.empty() || cbInfo->asyncDelivery) {
           cbInfo->futureHost = ubrn_futures::createFutureHost(rt, *cbInfo);
         }
 

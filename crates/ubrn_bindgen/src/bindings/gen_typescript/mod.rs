@@ -153,7 +153,7 @@ struct IndexTsWrapper {
     has_wasm_bindgen_glue: bool,
     /// Drops the `@ts-nocheck` header; set only when every namespace opts in.
     strict_type_checking: bool,
-    /// A namespace delivering over a port has a promise-returning
+    /// A namespace whose player answers with promises has a promise-returning
     /// `initialize()`, so the index awaits it.
     async_delivery: bool,
 }
@@ -181,6 +181,28 @@ pub fn render_async_index_for_test(namespaces: &[&str]) -> Result<Vec<(&'static 
         .map(|ns| ModuleMetadata::new(ns))
         .collect();
     generate_async_index_code(modules, false)
+}
+
+/// Test-only entry point: render `index.ts` for the given namespaces, with no
+/// wasm to stage and `@ts-nocheck` kept.
+#[doc(hidden)]
+pub fn render_index_for_test(
+    flavor: &crate::AbiFlavor,
+    namespaces: &[&str],
+    async_delivery: bool,
+) -> Result<String> {
+    let modules = namespaces
+        .iter()
+        .map(|ns| ModuleMetadata::new(ns))
+        .collect();
+    generate_index_code(
+        modules,
+        flavor.clone(),
+        String::new(),
+        false,
+        false,
+        async_delivery,
+    )
 }
 
 /// Test-only entry point: render the player lowlevel TS wrapper for a

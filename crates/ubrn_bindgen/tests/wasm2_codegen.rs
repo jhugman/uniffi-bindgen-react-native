@@ -141,6 +141,17 @@ fn wasm2_player_ffi_promises_returns_under_async_delivery() {
 }
 
 #[test]
+fn wasm2_player_ffi_under_async_delivery_does_not_mention_string_helpers() {
+    // Wasm2 has a TextEncoder, so the player installs no string helpers.
+    let rendered = render_player_lowlevel_for_test(&AbiFlavor::Wasm2, true)
+        .expect("rendering wasm2 player wrapper-ffi.ts should succeed");
+    assert!(
+        !rendered.contains("string helpers"),
+        "wasm2 has no string helpers to except:\n{rendered}"
+    );
+}
+
+#[test]
 fn wasm2_player_table_renders_an_async_entry() {
     let rendered = render_player_lowlevel_for_test(&AbiFlavor::Wasm2, false)
         .expect("rendering wasm2 player wrapper-ffi.ts should succeed");
