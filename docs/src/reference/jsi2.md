@@ -21,10 +21,12 @@ bypassed the library throws at import.
 
 ### Versions
 
+`@ubjs/react-native` supports React Native releases from the last 12 months:
+**0.83 or later** as of this release, as its peer range says.
+
 Async calls run on a loop inside `@ubjs/react-native`, which queues its work on
-React Native's microtask queue. That needs **React Native 0.77 or later, on the
-new architecture**, with the microtask queue on, which is the default there.
-The package's peer range says 0.77.
+React Native's microtask queue. That needs the new architecture, with the
+microtask queue on, which is the default there.
 
 Without the queue, async calls fail rather than run late. On Hermes, each one
 throws "uniffi: async calls need React Native's microtask queue" and starts
