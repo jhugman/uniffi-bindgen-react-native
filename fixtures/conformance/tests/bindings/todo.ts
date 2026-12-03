@@ -37,6 +37,7 @@ export const TODO: TodoList = {
     "r09.abort-while-awaiting-callback": NO_ASYNC_ENTRIES,
     "r09.rust-drops-callback": NO_ASYNC_ENTRIES,
     "r10.woken-out-of-order": NO_ASYNC_ENTRIES,
+    "r12.free-while-call-in-flight": NO_ASYNC_ENTRIES,
   },
   "async-wasm": {},
   "async-napi": {},

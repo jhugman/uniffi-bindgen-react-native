@@ -44,17 +44,20 @@ fn run_rung(
 }
 
 /// The jsi2 `ConformanceHost`: the registered player from the generated
-/// getter, which never runs the generated `initialize()`. A script under the
+/// getter, which never runs the generated `initialize()`. Hermes has no
+/// `FinalizationRegistry`, so the host hands out generated code's registry,
+/// which falls back to the player's. A script under the
 /// test-runner reads neither env nor argv, so the filter is written in here.
 /// Its `console.log` is `print`, which flushes each line.
 fn jsi2_host(filter: Option<&str>) -> String {
     let filter = conformance::filter_literal(filter);
     format!(
         r#"import type {{ ConformanceHost }} from "@/conformance";
-import getter from "./conformance-ffi";
+import getter, {{ uniffiFinalizationRegistry }} from "./conformance-ffi";
 export const host: ConformanceHost = {{
   flavour: "jsi2", profile: "sync", capabilities: ["threads", "unwind"], filter: {filter},
   open: async () => getter() as any,
+  finalizationRegistry: uniffiFinalizationRegistry,
   log: (line) => {{ console.log(line); }},
 }};
 "#

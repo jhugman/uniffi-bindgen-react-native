@@ -50,7 +50,8 @@ fn run_rung(
 /// [`WORKER_BOOTSTRAP_FILE`] and returns a sender over the bindgen's merged
 /// table, so the generated `initialize()` never runs. `capabilities` is a
 /// TypeScript array literal. With `fresh`, an isolated case gets a Worker of
-/// its own; without it, it shares the first.
+/// its own; without it, it shares the first. `openChannel` gives a case a
+/// Worker of its own, which the case may close.
 ///
 /// `close` ends every Worker: a live one would keep node running after the
 /// summary. It fails if any Worker crashed during the run.
@@ -76,6 +77,11 @@ async function open(): Promise<any> {{
     workerData: {{ port: ch.port1 }}, transferList: [ch.port1], execArgv: [],
   }});
   const sender: any = createSender(PLAYER_DEFINITIONS, ch.port2);
+  // Closing a node sender closes both ends, so a case that closes its own
+  // channel may see its Worker exit by itself, which is expected.
+  let closed = false;
+  const closeSender = sender.close;
+  sender.close = () => {{ closed = true; closeSender(); }};
   // A node MessagePort emits `close` when its far end goes, but
   // `@ubjs/worker` listens only for a `closed` thenable, which node ports
   // lack: without this, every call to a dead Worker waits out its case
@@ -91,7 +97,8 @@ async function open(): Promise<any> {{
   // A crash is a far-end failure a case may not see, as when a Worker dies
   // after its last reply, so `close` fails the run with it. `terminate()`
   // raises no `error` but exits with code 1, so only the exit of a Worker
-  // the host is terminating is ignored.
+  // the host is terminating is ignored. A natural exit after a close has
+  // code 0.
   const o = {{ sender, worker, terminating: false }};
   worker.on("error", (e) => {{
     crashed.push(String(e));
@@ -100,7 +107,7 @@ async function open(): Promise<any> {{
   worker.on("exit", (code) => {{
     if (o.terminating) return;
     if (code !== 0) crashed.push(`exited with ${{code}}`);
-    failed(`exited with ${{code}}`);
+    if (!closed) failed(`exited with ${{code}}`);
   }});
   opened.push(o);
   // Wait for the Worker to answer once, so its start-up (tsx, the
@@ -113,7 +120,7 @@ async function open(): Promise<any> {{
 }}
 export const host: ConformanceHost = {{
   flavour: "{flavour}", profile: "async", capabilities: {capabilities}, filter: {filter},
-  open,{fresh}
+  open,{fresh} openChannel: open,
   close: async () => {{
     for (const o of opened) {{
       o.terminating = true;
