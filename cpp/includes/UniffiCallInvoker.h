@@ -5,6 +5,7 @@
  */
 #pragma once
 #include <ReactCommon/CallInvoker.h>
+#include <atomic>
 #include <condition_variable>
 #include <future>
 #include <jsi/jsi.h>
@@ -46,37 +47,79 @@ public:
   UniffiCallInvoker(std::shared_ptr<react::CallInvoker> callInvoker)
       : callInvoker_(callInvoker), threadId_(std::this_thread::get_id()) {}
 
+  bool isOnJsThread() const noexcept {
+    return std::this_thread::get_id() == threadId_;
+  }
+
   /**
    * Invokes the given function on the JS thread.
    *
    * If called from the JS thread, then the callback func is invoked
-   * immediately.
+   * immediately using `rt` (which must be non-null on the JS thread).
    *
-   * Otherwise, the callback is invoked on the JS thread, and this thread blocks
-   * until it completes.
+   * Otherwise, the callback is invoked on the JS thread via CallInvoker (never
+   * dereferencing `rt` on the caller thread), and this thread blocks until it
+   * completes or the invoker discards the task during teardown.
    */
-  void invokeBlocking(jsi::Runtime &rt, UniffiCallFunc &func) {
+  void invokeBlocking(jsi::Runtime *rt, UniffiCallFunc &func) {
     if (std::this_thread::get_id() == threadId_) {
-      func(rt);
+      if (rt != nullptr) {
+        func(*rt);
+      }
     } else {
-      std::promise<void> promise;
-      auto future = promise.get_future();
-      react::CallFunc wrapper = [&func, &promise](jsi::Runtime &rt) {
-        func(rt);
-        promise.set_value();
+      struct PromiseGuard {
+        std::shared_ptr<std::promise<void>> promise;
+        std::atomic_flag settled = ATOMIC_FLAG_INIT;
+        explicit PromiseGuard(std::shared_ptr<std::promise<void>> p)
+            : promise(std::move(p)) {}
+        PromiseGuard(const PromiseGuard &) = delete;
+        PromiseGuard &operator=(const PromiseGuard &) = delete;
+        void settle() noexcept {
+          if (!settled.test_and_set(std::memory_order_acq_rel) && promise) {
+            try {
+              promise->set_value();
+            } catch (...) {
+            }
+          }
+        }
+        ~PromiseGuard() noexcept { settle(); }
+      };
+      auto promise = std::make_shared<std::promise<void>>();
+      auto future = promise->get_future();
+      auto guard = std::make_shared<PromiseGuard>(promise);
+      auto copiedFunc = func;
+      react::CallFunc wrapper = [copiedFunc = std::move(copiedFunc),
+                                 guard = std::move(guard)](jsi::Runtime &jsRt) mutable {
+        try {
+          copiedFunc(jsRt);
+        } catch (...) {
+          guard->settle();
+          throw;
+        }
+        guard->settle();
       };
       callInvoker_->invokeAsync(std::move(wrapper));
       future.wait();
     }
   }
 
+  void invokeBlocking(jsi::Runtime &rt, UniffiCallFunc &func) {
+    invokeBlocking(&rt, func);
+  }
+
   /**
    * Invokes the given function on the JS thread, by adding to
-   * the event queue.
+   * the event queue without dereferencing a caller-side runtime pointer.
    */
-  void invokeNonBlocking(jsi::Runtime &, UniffiCallFunc func) {
-    react::CallFunc wrapper = [func](jsi::Runtime &rt) { func(rt); };
+  void invokeNonBlocking(UniffiCallFunc func) {
+    react::CallFunc wrapper = [func = std::move(func)](jsi::Runtime &rt) mutable {
+      func(rt);
+    };
     callInvoker_->invokeAsync(std::move(wrapper));
+  }
+
+  void invokeNonBlocking(jsi::Runtime &, UniffiCallFunc func) {
+    invokeNonBlocking(std::move(func));
   }
 };
 } // namespace uniffi_runtime

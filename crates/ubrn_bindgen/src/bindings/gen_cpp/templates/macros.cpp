@@ -32,6 +32,20 @@ jsi::Value {{ module_name }}::{% call cpp_func_name(func) %}(jsi::Runtime& rt, c
 {%- endmacro %}
 
 {%- macro cpp_fn_rust_caller_body_with_func_name(func, func_name) %}
+        {%- if func_name.contains("_rust_future_poll_") %}
+        auto future_handle = uniffi_jsi::Bridging</*handle*/ uint64_t>::fromJs(rt, callInvoker, args[0]);
+        auto js_data = uniffi_jsi::Bridging</*handle*/ uint64_t>::fromJs(rt, callInvoker, args[2]);
+        auto poll_binding = {{ ci.cpp_namespace() }}::cb::rustfuturecontinuationcallback::registerPoll(
+            rt, callInvoker, args[1], future_handle, js_data
+        );
+        {{ func_name }}(future_handle, poll_binding.first, poll_binding.second);
+        return jsi::Value::undefined();
+        {%- else if func_name.contains("_rust_future_free_") %}
+        auto future_handle = uniffi_jsi::Bridging</*handle*/ uint64_t>::fromJs(rt, callInvoker, args[0]);
+        {{ func_name }}(future_handle);
+        {{ ci.cpp_namespace() }}::cb::rustfuturecontinuationcallback::forgetFuture(future_handle);
+        return jsi::Value::undefined();
+        {%- else %}
         {%- if func.has_rust_call_status_arg() %}
         RustCallStatus status = {{ ci.cpp_namespace() }}::Bridging<RustCallStatus>::rustSuccess(rt);
         {%- endif %}
@@ -64,6 +78,7 @@ jsi::Value {{ module_name }}::{% call cpp_func_name(func) %}(jsi::Runtime& rt, c
         {%- when None %}
         return jsi::Value::undefined();
         {%- endmatch %}
+        {%- endif %}
 {%- endmacro %}
 
 {%- macro arg_from_js(arg, index) -%}
@@ -138,7 +153,7 @@ jsi::Value {{ module_name }}::{% call cpp_func_name(func) %}(jsi::Runtime& rt, c
 #}
 {%- macro callback_fn_cleanup(callback) %}
 {%- let ns = callback.cpp_namespace(ci) %}
-{{- ns }}::cleanup();
+{{- ns }}::cleanup(runtime_, callInvoker.get());
 {%- endmacro %}
 
 {#-
@@ -148,7 +163,7 @@ jsi::Value {{ module_name }}::{% call cpp_func_name(func) %}(jsi::Runtime& rt, c
 {%- macro callback_fn_free_cleanup(callback) %}
 {%- for st in self.ci.iter_ffi_structs_for_free() %}
 {%- let ns = st.cpp_namespace_free(ci) %}
-{{- ns }}::cleanup();
+{{- ns }}::cleanup(runtime_, callInvoker.get());
 {%- endfor %}
 {%- endmacro %}
 
@@ -170,7 +185,7 @@ jsi::Value {{ module_name }}::{% call cpp_func_name(func) %}(jsi::Runtime& rt, c
 
 {%- macro callback_fn_vtable_field_cleanup(ffi_struct, field) %}
 {%- if field.is_user_callback() %}
-{{- field.cpp_namespace_in_struct(ci, ffi_struct.name()) }}::cleanup();
+{{- field.cpp_namespace_in_struct(ci, ffi_struct.name()) }}::cleanup(runtime_, callInvoker.get());
 {%- endif %}
 {%- endmacro %}
 

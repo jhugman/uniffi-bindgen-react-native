@@ -10,7 +10,9 @@
 #include <map>
 #include <utility>
 #include <iostream>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace react = facebook::react;
 namespace jsi = facebook::jsi;
@@ -77,7 +79,7 @@ extern "C" {
 {{ module_name }}::{{ module_name }}(
     jsi::Runtime &rt,
     std::shared_ptr<uniffi_runtime::UniffiCallInvoker> invoker
-) : callInvoker(invoker), props() {
+) : callInvoker(invoker), runtime_(&rt), props() {
     // Map from Javascript names to the cpp names
     {%- for func in ci.iter_ffi_functions_js_to_cpp() %}
     {%- let name = func.name()|fmt("ubrn_{}") %}
@@ -216,7 +218,7 @@ std::vector<jsi::PropNameID> {{ module_name }}::getPropertyNames(jsi::Runtime& r
 }
 
 void {{ module_name }}::set(jsi::Runtime& rt, const jsi::PropNameID& name, const jsi::Value& value) {
-    props.insert_or_assign(name.utf8(rt), &value);
+    props.insert_or_assign(name.utf8(rt), jsi::Value(rt, value));
 }
 
 {{ module_name }}::~{{ module_name }}() {

@@ -17,6 +17,8 @@ class {{ module_name }} : public jsi::HostObject {
   private:
     // For calling back into JS from Rust.
     std::shared_ptr<uniffi_runtime::UniffiCallInvoker> callInvoker;
+    // Identifies the owning runtime so destructor cleanup never clears a newer reloaded runtime.
+    jsi::Runtime *runtime_;
 
   protected:
     std::map<std::string,jsi::Value> props;

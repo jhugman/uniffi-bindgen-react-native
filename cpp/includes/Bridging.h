@@ -5,6 +5,8 @@
  */
 #pragma once
 
+#include <vector>
+
 namespace uniffi_jsi {
 
 // Declare the Bridging template
@@ -27,6 +29,18 @@ public:
 private:
   uint8_t *_data;
   size_t len;
+};
+
+/* Owning MutableBuffer backed by std::vector so copied buffers are freed on GC. */
+class COwnedMutableBuffer : public jsi::MutableBuffer {
+public:
+  explicit COwnedMutableBuffer(std::vector<uint8_t> data)
+      : _data(std::move(data)) {}
+  size_t size() const override { return _data.size(); }
+  uint8_t *data() override { return _data.data(); }
+
+private:
+  std::vector<uint8_t> _data;
 };
 
 // Wrap an `ArrayBuffer` as a `Uint8Array` by invoking the JS-side
