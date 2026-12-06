@@ -1,6 +1,6 @@
 [package]
 name = "uniffi-runtime-javascript"
-version = "0.31.0-8"
+version = "0.32.2-vidlg.1"
 edition = "2021"
 authors = ["James Hugman <james@hugman.tv>"]
 description = "wasm-bindgen runtime for UniFFI-generated Javascript bindings crates"

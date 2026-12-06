@@ -1908,7 +1908,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-bindgen-react-native"
-version = "0.31.0-8"
+version = "0.32.2-vidlg.1"
 dependencies = [
  "anyhow",
  "askama 0.13.1",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-runtime-javascript"
-version = "0.31.0-8"
+version = "0.32.2-vidlg.1"
 dependencies = [
  "uniffi_core",
  "wasm-bindgen",
