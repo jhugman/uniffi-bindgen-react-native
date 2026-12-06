@@ -14,6 +14,7 @@ mod builders;
 mod docstring;
 mod nodes;
 mod type_helpers;
+use type_helpers::{ffi_converter_name_for, type_label_for};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -176,7 +177,15 @@ impl ImportAccumulator {
     }
 
     fn collect_simple_wrapper(&mut self, w: &TsSimpleWrapper) {
-        self.add_infra_value(&w.infra_class);
+        match w.infra_class.as_str() {
+            "Box" => {}
+            "Set" => {
+                self.add_infra_value("AbstractFfiConverterByteArray");
+                self.add_infra_value("FfiConverterArray");
+                self.add_runtime_cursor();
+            }
+            _ => self.add_infra_value(&w.infra_class),
+        }
     }
 
     fn collect_string_helper(&mut self) {
@@ -396,6 +405,22 @@ impl TsApiModule {
                         string_helper_emitted = true;
                         defs.push(TsTypeDefinition::StringHelper(build_string_helper(flavor)));
                     }
+                }
+                general::TypeDefinition::Box(b) => {
+                    deferred_wrappers.push(TsTypeDefinition::SimpleWrapper(TsSimpleWrapper {
+                        infra_class: "Box".into(),
+                        ffi_converter_name: ffi_converter_name_for(config, &b.self_type),
+                        type_label: type_label_for(config, &b.self_type.ty),
+                        inner_converters: vec![ffi_converter_name_for(config, &b.inner)],
+                    }))
+                }
+                general::TypeDefinition::Set(s) => {
+                    deferred_wrappers.push(TsTypeDefinition::SimpleWrapper(TsSimpleWrapper {
+                        infra_class: "Set".into(),
+                        ffi_converter_name: ffi_converter_name_for(config, &s.self_type),
+                        type_label: type_label_for(config, &s.inner.ty),
+                        inner_converters: vec![ffi_converter_name_for(config, &s.inner)],
+                    }))
                 }
                 general::TypeDefinition::Optional(opt) => {
                     deferred_wrappers

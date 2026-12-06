@@ -108,7 +108,7 @@ pub struct SourceArgs {
     pub(crate) config: Option<Utf8PathBuf>,
 
     /// Treat the input file as a library, extracting any Uniffi definitions from that.
-    #[clap(long = "library", conflicts_with_all = ["config", "lib_file"])]
+    #[clap(long = "library", conflicts_with = "lib_file")]
     pub(crate) library_mode: bool,
 
     /// A UDL file or library file
@@ -183,12 +183,8 @@ impl BindingsArgs {
         }
 
         // TypeScript generation via pipeline
-        // The pipeline needs per-crate configs (not the --config override) so that
-        // each namespace gets its own crate's uniffi.toml (e.g. custom type mappings).
-        // TODO check this is the desired behavior in uniffi-rs 0.31.x.
-        let pipeline_loader = self.create_pipeline_loader(manifest_path)?;
-        let metadata = load_metadata(&pipeline_loader, &source_path)?;
-        let initial_root = pipeline_loader.load_pipeline_initial_root(&source_path, metadata)?;
+        let metadata = load_metadata(&loader, &source_path)?;
+        let initial_root = loader.load_pipeline_initial_root(&source_path, metadata)?;
         let general_root = general::pipeline("react-native").execute(initial_root)?;
 
         generate_ffi_from_pipeline(
@@ -209,31 +205,22 @@ impl BindingsArgs {
 
     fn create_loader(&self, manifest_path: Option<&Utf8PathBuf>) -> Result<BindgenLoader> {
         let mut bindgen_paths = BindgenPaths::default();
-        if let Some(config_path) = &self.source.config {
-            bindgen_paths.add_config_override_layer(config_path.clone());
+        let (config, roots) = self
+            .source
+            .config
+            .as_ref()
+            .map(|p| uniffi_bindgen::GlobalConfig::from_file(p))
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(layer) = roots {
+            bindgen_paths.add_layer(layer);
         }
         let cwd = Utf8PathBuf::from("Cargo.toml");
         let manifest_path = manifest_path.unwrap_or(&cwd);
         let cargo_metadata = CrateMetadata::cargo_metadata(manifest_path)?;
         let config_supplier = CrateConfigSupplier::from(cargo_metadata);
         bindgen_paths.add_layer(config_supplier);
-        Ok(BindgenLoader::new(bindgen_paths))
-    }
-
-    /// Create a loader for the pipeline that uses only per-crate configs.
-    ///
-    /// The `--config` override applies a single TOML to ALL crates, which breaks
-    /// multi-crate scenarios where each dependency has its own `uniffi.toml`
-    /// (e.g. custom type mappings). The pipeline needs each namespace to get its
-    /// own crate's config.
-    fn create_pipeline_loader(&self, manifest_path: Option<&Utf8PathBuf>) -> Result<BindgenLoader> {
-        let mut bindgen_paths = BindgenPaths::default();
-        let cwd = Utf8PathBuf::from("Cargo.toml");
-        let manifest_path = manifest_path.unwrap_or(&cwd);
-        let cargo_metadata = CrateMetadata::cargo_metadata(manifest_path)?;
-        let config_supplier = CrateConfigSupplier::from(cargo_metadata);
-        bindgen_paths.add_layer(config_supplier);
-        Ok(BindgenLoader::new(bindgen_paths))
+        Ok(BindgenLoader::new(bindgen_paths, config))
     }
 }
 

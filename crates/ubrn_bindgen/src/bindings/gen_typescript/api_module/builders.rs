@@ -82,7 +82,7 @@ pub(super) fn build_custom_type(config: &Config, custom: &general::CustomType) -
     let ffi_converter_name = ffi_converter_name_for(config, &custom.self_type);
     let builtin_type_name = type_label_for(config, &custom.builtin.ty);
     let builtin_ffi_converter = ffi_converter_name_for(config, &custom.builtin);
-    let ffi_type_name = ffi_type_to_ts_name(&custom.builtin.ffi_type.ty);
+    let ffi_type_name = ffi_type_to_ts_name(&custom.builtin.ffi_type);
 
     let custom_config = config
         .custom_types
@@ -141,6 +141,7 @@ fn render_literal(config: &Config, lit: &general::Literal) -> String {
             format!("{type_name}.{variant_name}")
         }
         general::Literal::EmptySequence => "[]".into(),
+        general::Literal::EmptySet => "new Set()".into(),
         general::Literal::EmptyMap => "new Map()".into(),
         general::Literal::None => "undefined".into(),
         general::Literal::Some { inner } => render_default_value(config, inner),
@@ -149,7 +150,7 @@ fn render_literal(config: &Config, lit: &general::Literal) -> String {
 
 fn render_default_value(config: &Config, dv: &general::DefaultValue) -> String {
     match dv {
-        general::DefaultValue::Literal(lit_node) => render_literal(config, &lit_node.lit),
+        general::DefaultValue::Literal(lit_node) => render_literal(config, lit_node),
         general::DefaultValue::Default(tn) => render_type_default(config, &tn.ty),
     }
 }
@@ -176,6 +177,8 @@ fn render_type_default(_config: &Config, ty: &general::Type) -> String {
         general::Type::Bytes => "new Uint8Array()".into(),
         general::Type::Optional { .. } => "undefined".into(),
         general::Type::Sequence { .. } => "[]".into(),
+        general::Type::Box { inner_type } => render_type_default(_config, inner_type),
+        general::Type::Set { .. } => "new Set()".into(),
         general::Type::Map { .. } => "new Map()".into(),
         general::Type::Custom { builtin, .. } => render_type_default(_config, builtin),
         general::Type::Record { name, .. } => {
@@ -207,8 +210,8 @@ fn render_type_default(_config: &Config, ty: &general::Type) -> String {
 
 /// Discriminants stay in JS (not sent across the FFI), so large integers
 /// can be safely narrowed to JS numbers when they fit.
-fn render_variant_discr(config: &Config, discr: &general::LiteralNode) -> String {
-    match &discr.lit {
+fn render_variant_discr(config: &Config, discr: &general::Literal) -> String {
+    match discr {
         general::Literal::String(s) => format!("\"{}\"", s),
         general::Literal::UInt(n, _, type_node) => match &type_node.ty {
             general::Type::Int64 | general::Type::UInt64 => {
@@ -285,9 +288,7 @@ pub(super) fn build_variant(config: &Config, variant: &general::Variant) -> TsVa
 
 /// `Some` only when Rust declares an explicit discriminant type (e.g. `#[repr(u8)]`).
 fn discr_type_for(config: &Config, en: &general::Enum) -> Option<String> {
-    en.meta_discr_type
-        .as_ref()
-        .map(|t| type_label_for(config, &t.ty))
+    Some(type_label_for(config, &en.discr_type.ty))
 }
 
 pub(super) fn build_enum(config: &Config, en: &general::Enum, flavor: &AbiFlavor) -> TsEnum {
@@ -444,7 +445,7 @@ pub(super) fn build_callable(
         .collect();
     let return_type = callable.return_type.ty.as_ref().map(|tn| {
         let ts_type = type_label_for(config, &tn.ty);
-        let ffi_type = ffi_type_to_ts_name(&tn.ffi_type.ty);
+        let ffi_type = ffi_type_to_ts_name(&tn.ffi_type);
         let is_rust_buffer = ffi_type == "Uint8Array";
         TsReturnType {
             ts_type,
@@ -737,7 +738,7 @@ fn build_vtable_field(
         false,
     ));
 
-    let general::FfiType::Function(ref ffi_fn_name) = vm.ffi_type.ty else {
+    let general::FfiType::Function(ref ffi_fn_name) = vm.ffi_type else {
         return TsVtableField {
             name,
             method,
@@ -773,7 +774,7 @@ fn build_foreign_future_result(callable: &general::Callable) -> Option<TsForeign
                 .return_type
                 .ty
                 .as_ref()
-                .map(|tn| ffi_default_value_for(&tn.ffi_type.ty))
+                .map(|tn| ffi_default_value_for(&tn.ffi_type))
                 .unwrap_or_default(),
         })
 }
@@ -792,7 +793,7 @@ fn build_closure_args(
             .filter(|a| a.name != "uniffi_out_return" && a.name != "uniffi_out_dropped_callback")
             .map(|a| TsFfiArg {
                 name: arg_name(&a.name),
-                ffi_type: ffi_type_to_ts_name(&a.ty.ty),
+                ffi_type: ffi_type_to_ts_name(&a.ty),
             })
             .collect();
         (args, ffi_fn.has_rust_call_status_arg)
@@ -803,7 +804,7 @@ fn build_closure_args(
         }];
         args.extend(callable.arguments.iter().map(|a| TsFfiArg {
             name: arg_name(&a.name),
-            ffi_type: ffi_type_to_ts_name(&a.ty.ffi_type.ty),
+            ffi_type: ffi_type_to_ts_name(&a.ty.ffi_type),
         }));
         (args, false)
     }

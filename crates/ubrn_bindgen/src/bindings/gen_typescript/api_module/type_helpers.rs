@@ -90,6 +90,8 @@ pub(super) fn type_label_for(config: &Config, ty: &general::Type) -> String {
         general::Type::Optional { inner_type } => {
             format!("{} | undefined", type_label_for(config, inner_type))
         }
+        general::Type::Box { inner_type } => type_label_for(config, inner_type),
+        general::Type::Set { inner_type } => format!("Set<{}>", type_label_for(config, inner_type)),
         general::Type::Sequence { inner_type } => {
             format!("Array<{}>", type_label_for(config, inner_type))
         }

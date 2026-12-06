@@ -64,8 +64,7 @@ fn async_entries<'a>(
                 .unwrap_or_else(|| panic!("async_data names `{complete}`, which is not defined"))
                 .return_type
                 .ty
-                .as_ref()
-                .map(|rt| &rt.ty);
+                .as_ref();
             let def = PlayerAsyncDef {
                 poll: data.ffi_rust_future_poll.0.clone(),
                 cancel: data.ffi_rust_future_cancel.0.clone(),
@@ -156,14 +155,14 @@ impl PlayerFfiModule {
                     let args: Vec<String> = func
                         .arguments
                         .iter()
-                        .map(|arg| ffi_type_to_player(&arg.ty.ty))
+                        .map(|arg| ffi_type_to_player(&arg.ty))
                         .collect();
 
                     let ret = func
                         .return_type
                         .ty
                         .as_ref()
-                        .map(|rt| ffi_type_to_player(&rt.ty))
+                        .map(|rt| ffi_type_to_player(rt))
                         .unwrap_or_else(|| "FfiType.Void".into());
 
                     result.push(PlayerFunctionDef {
@@ -203,7 +202,7 @@ impl PlayerFfiModule {
                     .filter(|a| {
                         a.name != "uniffi_out_return" && a.name != "uniffi_out_dropped_callback"
                     })
-                    .map(|arg| ffi_type_to_player(&arg.ty.ty))
+                    .map(|arg| ffi_type_to_player(&arg.ty))
                     .collect();
 
                 let ret = if has_out_return {
@@ -212,13 +211,13 @@ impl PlayerFfiModule {
                         .find(|a| {
                             a.name == "uniffi_out_return" || a.name == "uniffi_out_dropped_callback"
                         })
-                        .map(|a| ret_tag_for_out_return(&a.ty.ty))
+                        .map(|a| ret_tag_for_out_return(&a.ty))
                         .unwrap_or_else(|| "FfiType.Void".into())
                 } else {
                     ft.return_type
                         .ty
                         .as_ref()
-                        .map(|rt| ffi_type_to_player(&rt.ty))
+                        .map(|rt| ffi_type_to_player(rt))
                         .unwrap_or_else(|| "FfiType.Void".into())
                 };
 
@@ -245,7 +244,7 @@ impl PlayerFfiModule {
                     .iter()
                     .map(|f| PlayerFieldDef {
                         name: f.name.clone(),
-                        type_expr: ffi_type_to_player(&f.ty.ty),
+                        type_expr: ffi_type_to_player(&f.ty),
                     })
                     .collect();
 
@@ -319,7 +318,7 @@ impl PlayerFfiModule {
             .iter()
             .map(|arg| FfiArgDecl {
                 name: arg.name.to_lower_camel_case(),
-                type_name: ffi_type_to_ts(&arg.ty.ty),
+                type_name: ffi_type_to_ts(&arg.ty),
             })
             .collect();
 
@@ -351,11 +350,7 @@ impl PlayerFfiModule {
             });
         }
 
-        let return_type = func
-            .return_type
-            .ty
-            .as_ref()
-            .map(|rt| ffi_type_to_ts(&rt.ty));
+        let return_type = func.return_type.ty.as_ref().map(|rt| ffi_type_to_ts(rt));
 
         FfiFunctionDecl {
             name: func.name.0.clone(),
@@ -413,18 +408,18 @@ mod tests {
             return_type: general::FfiReturnType {
                 ty: Some(handle.clone().into()),
             },
+            has_rust_call_status_arg: false,
             kind: general::FfiFunctionKind::Scaffolding,
-            ..Default::default()
         };
         let complete = general::FfiFunction {
             name: export("complete"),
+            async_data: None,
             arguments: vec![general::FfiArgument::new("handle", handle)],
             return_type: general::FfiReturnType {
                 ty: Some(general::FfiType::UInt8.into()),
             },
             has_rust_call_status_arg: true,
             kind: general::FfiFunctionKind::RustFutureComplete,
-            ..Default::default()
         };
         let entries = async_entries(&[start.clone().into(), complete.into()]);
 
@@ -457,11 +452,11 @@ mod tests {
             arguments.extend(extra_args);
             general::FfiFunction {
                 name: name(verb),
+                async_data: None,
                 arguments,
                 return_type: general::FfiReturnType { ty: ret },
                 has_rust_call_status_arg: status,
                 kind,
-                ..Default::default()
             }
         };
         let start = general::FfiFunction {
@@ -478,8 +473,8 @@ mod tests {
             return_type: general::FfiReturnType {
                 ty: Some(handle.clone().into()),
             },
+            has_rust_call_status_arg: false,
             kind: general::FfiFunctionKind::Scaffolding,
-            ..Default::default()
         };
         let continuation_name = general::FfiFunctionTypeName(RUST_FUTURE_CONTINUATION.into());
         let poll = family(
@@ -527,6 +522,11 @@ mod tests {
         };
         general::Namespace {
             name: "x".into(),
+            crate_name: "x".into(),
+            config_toml: None,
+            docstring: None,
+            functions: vec![],
+            type_definitions: vec![],
             ffi_definitions: [
                 start.into(),
                 poll.into(),
@@ -537,7 +537,13 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            ..Default::default()
+            checksums: vec![],
+            ffi_rustbuffer_alloc: general::RustFfiFunctionName(String::new()),
+            ffi_rustbuffer_from_bytes: general::RustFfiFunctionName(String::new()),
+            ffi_rustbuffer_free: general::RustFfiFunctionName(String::new()),
+            ffi_rustbuffer_reserve: general::RustFfiFunctionName(String::new()),
+            ffi_uniffi_contract_version: general::RustFfiFunctionName(String::new()),
+            correct_contract_version: String::new(),
         }
     }
 

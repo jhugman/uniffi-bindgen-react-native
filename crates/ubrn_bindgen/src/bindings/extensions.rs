@@ -23,6 +23,7 @@ use uniffi_bindgen::{
 pub(crate) impl ComponentInterface {
     fn ffi_function_string_to_buffer(&self) -> FfiFunction {
         let meta = uniffi_meta::FnMetadata {
+            orig_name: None,
             module_path: "internal".to_string(),
             name: "ffi__string_to_buffer".to_owned(),
             is_async: false,
@@ -43,6 +44,7 @@ pub(crate) impl ComponentInterface {
 
     fn ffi_function_string_from_buffer(&self) -> FfiFunction {
         let meta = uniffi_meta::FnMetadata {
+            orig_name: None,
             module_path: "internal".to_string(),
             name: "ffi__string_from_buffer".to_owned(),
             is_async: false,
@@ -63,6 +65,7 @@ pub(crate) impl ComponentInterface {
 
     fn ffi_function_string_to_bytelength(&self) -> FfiFunction {
         let meta = uniffi_meta::FnMetadata {
+            orig_name: None,
             module_path: "internal".to_string(),
             name: "ffi__string_to_byte_length".to_owned(),
             is_async: false,
@@ -83,6 +86,7 @@ pub(crate) impl ComponentInterface {
 
     fn ffi_function_read_string_from_buffer(&self) -> FfiFunction {
         let meta = uniffi_meta::FnMetadata {
+            orig_name: None,
             module_path: "internal".to_string(),
             name: "ffi__read_string_from_buffer".to_owned(),
             is_async: false,
@@ -143,6 +147,7 @@ pub(crate) impl ComponentInterface {
 pub(crate) impl Object {
     fn ffi_function_bless_pointer(&self) -> FfiFunction {
         let meta = uniffi_meta::MethodMetadata {
+            orig_name: None,
             module_path: "internal".to_string(),
             self_name: self.name().to_string(),
             name: "ffi__bless_pointer".to_owned(),
