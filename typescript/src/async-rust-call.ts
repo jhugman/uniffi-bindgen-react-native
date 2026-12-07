@@ -176,11 +176,16 @@ export async function uniffiDriveRustFuture<F, S extends UniffiRustCallStatus>(
   // don't prevent process exit). Without a ref'd handle here, the event loop may
   // exit before the callback fires — especially on Linux where event loop
   // draining is more aggressive than on macOS.
-  // Only needed when setTimeout is natively available (i.e. Node.js / napi
-  // runtime); Hermes/JSI provides timers via a polyfill that may not be loaded
-  // yet at import time, and WASM has its own event loop.
+  // Only the Node.js / napi runtime needs this keep-alive. Browser and worker
+  // runtimes also provide setTimeout, but WASM has its own event loop, and
+  // Hermes/JSI may only have a timer polyfill.
+  const nodeVersion = (
+    globalThis as {
+      process?: { versions?: { node?: string } };
+    }
+  ).process?.versions?.node;
   const keepAlive =
-    typeof setTimeout === "function"
+    nodeVersion !== undefined && typeof setTimeout === "function"
       ? setTimeout(() => {}, 2_147_483_647)
       : undefined;
 
