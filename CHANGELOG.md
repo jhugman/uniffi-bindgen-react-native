@@ -22,6 +22,7 @@
 - `@ubjs/wasm`: a `u32`, `u64` or handle that Rust passes to a callback, and a handle that Rust returns, arrive unsigned, and a callback's 16-bit return no longer overwrites the two bytes after it.
 - `@ubjs/wasm`: when a sync callback calls back into the same Rust function, the outer call no longer reports the inner call's error, or frees it a second time.
 - `@ubjs/wasm`: a crate with an async callback method that returns `u16` or `i16` no longer fails to register.
+- A Rust string that starts with U+FEFF now keeps that character in JS. Regenerate your bindings ([#513](https://github.com/jhugman/uniffi-bindgen-react-native/issues/513)). Thank you [@Lupusa87](https://github.com/Lupusa87)!
 
 **Full Changelog**: https://github.com/jhugman/uniffi-bindgen-react-native/compare/0.31.0-8...main
 
