@@ -7,7 +7,9 @@ const stringConverter = (() => {
     let _encoder: InstanceType<typeof TextEncoder> | undefined;
     let _decoder: InstanceType<typeof TextDecoder> | undefined;
     const encoder = () => (_encoder ??= new TextEncoder());
-    const decoder = () => (_decoder ??= new TextDecoder());
+    // ignoreBOM keeps a leading U+FEFF, which is part of the Rust string.
+    const decoder = () =>
+        (_decoder ??= new TextDecoder("utf-8", { ignoreBOM: true }));
     return {
         stringToBytes: (s: string) => encoder().encode(s),
         bytesToString: (ab: UniffiByteArray) => decoder().decode(ab),
@@ -38,9 +40,10 @@ const stringConverter = (() => {
 // string_from_buffer.
 const stringConverter = (() => {
     const encoder = new TextEncoder();
+    // ignoreBOM keeps a leading U+FEFF, which is part of the Rust string.
     const decoder: { decode(input: UniffiByteArray): string } =
         typeof TextDecoder !== "undefined"
-            ? new TextDecoder()
+            ? new TextDecoder("utf-8", { ignoreBOM: true })
             : {
                   decode: (bytes: UniffiByteArray) =>
                       nativeModule().{{ helper.ffi_string_from_buffer }}(

@@ -178,3 +178,17 @@ test("Cursor custom type does not collide with the runtime's Cursor class", (t) 
   const holderCursor: string = holder.cursor;
   t.assertEqual("in-a-holder", holderCursor);
 });
+
+// Regression test: a leading U+FEFF is an ordinary character in a Rust
+// string, not a byte-order mark, so decoding must not strip it.
+test("String starting with U+FEFF keeps it: return value", (t) => {
+  t.assertEqual("\uFEFFabc", echoString("\uFEFFabc"));
+});
+
+test("String starting with U+FEFF keeps it: record fields", (t) => {
+  const out = echoSettings(
+    Settings.create({ required: "\uFEFFabc", label: "\uFEFFdef" }),
+  );
+  t.assertEqual("\uFEFFabc", out.required);
+  t.assertEqual("\uFEFFdef", out.label);
+});
