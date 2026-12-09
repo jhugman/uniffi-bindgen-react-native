@@ -5,6 +5,10 @@
  */
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
 namespace uniffi_jsi {
 
 // Declare the Bridging template
@@ -26,6 +30,36 @@ public:
 
 private:
   uint8_t *_data;
+  size_t len;
+};
+
+// Overwrite `len` bytes with zeros. The stores go through a volatile pointer
+// so the compiler cannot drop them as dead, even when the memory is freed
+// right after.
+inline void secureZero(void *data, size_t len) {
+  volatile uint8_t *p = static_cast<volatile uint8_t *>(data);
+  for (size_t i = 0; i < len; ++i) {
+    p[i] = 0;
+  }
+}
+
+// A MutableBuffer that owns a native copy of some bytes. Unlike
+// CMutableBuffer, it frees the copy when the jsi::ArrayBuffer holding it is
+// garbage collected, and zeroes it first: these copies hold lowered strings
+// and serialized errors, which are often secrets (recovery phrases, keys,
+// passwords).
+class COwnedMutableBuffer : public jsi::MutableBuffer {
+public:
+  explicit COwnedMutableBuffer(size_t len)
+      : _data(new uint8_t[len]), len(len) {}
+  COwnedMutableBuffer(const COwnedMutableBuffer &) = delete;
+  COwnedMutableBuffer &operator=(const COwnedMutableBuffer &) = delete;
+  ~COwnedMutableBuffer() override { secureZero(_data.get(), len); }
+  size_t size() const override { return len; }
+  uint8_t *data() override { return _data.get(); }
+
+private:
+  std::unique_ptr<uint8_t[]> _data;
   size_t len;
 };
 
