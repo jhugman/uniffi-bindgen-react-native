@@ -46,14 +46,12 @@ template <> struct Bridging<std::string> {
       // Get the string out of the Value.
       auto string = value.asString(rt).utf8(rt);
 
-      // Make a copy of the bytes in the string.
+      // Copy the bytes into a buffer that frees (and zeroes) itself when the
+      // ArrayBuffer is collected, then zero the temporary UTF-8 copy.
       auto len = string.size();
-      auto bytes = new uint8_t[len];
-      std::memcpy(bytes, reinterpret_cast<uint8_t *>(string.data()), len);
-
-      // Construct an array buffer out of the new bytes.
-      auto payload =
-          std::make_shared<CMutableBuffer>(CMutableBuffer(bytes, len));
+      auto payload = std::make_shared<COwnedMutableBuffer>(len);
+      std::memcpy(payload->data(), string.data(), len);
+      secureZero(string.data(), len);
       auto arrayBuffer = jsi::ArrayBuffer(rt, payload);
 
       return uniffi_jsi::Bridging<jsi::ArrayBuffer>::arraybuffer_to_value(
@@ -68,6 +66,7 @@ template <> struct Bridging<std::string> {
     try {
       auto string = value.asString(rt).utf8(rt);
       auto v = static_cast<double>(string.size());
+      secureZero(string.data(), string.size());
       return jsi::Value(rt, v);
     } catch (const std::logic_error &e) {
       throw jsi::JSError(rt, e.what());
