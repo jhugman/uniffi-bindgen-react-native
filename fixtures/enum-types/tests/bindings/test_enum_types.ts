@@ -218,6 +218,33 @@ test("Variant with Option fields accepts omitted keys and undefined", (t) => {
   }
 });
 
+test("Tuple variant with Option fields roundtrips undefined", (t) => {
+  // Omitting trailing optional args type-checks only while they stay `?:`.
+  const value = OptionalFields.Tuple.new();
+  t.assertEqual(value, new OptionalFields.Tuple(undefined, undefined));
+  t.assertTrue(OptionalFields.Tuple.new("hello").inner[1] === undefined);
+  const out = identityOptionalFields(value);
+  if (OptionalFields.Tuple.instanceOf(out)) {
+    t.assertTrue(out.inner[0] === undefined);
+    t.assertTrue(out.inner[1] === undefined);
+  } else {
+    t.fail("expected Tuple");
+  }
+});
+
+test("Tuple variant with Option fields roundtrips populated values", (t) => {
+  const record = AnimalRecord.create({ value: 7 });
+  const value = OptionalFields.Tuple.new("hello", record);
+  t.assertEqual(value, new OptionalFields.Tuple("hello", record));
+  const out = identityOptionalFields(value);
+  if (OptionalFields.Tuple.instanceOf(out)) {
+    t.assertEqual(out.inner[0], "hello");
+    t.assertEqual(out.inner[1]?.value, 7);
+  } else {
+    t.fail("expected Tuple");
+  }
+});
+
 // This tests the generated Typescript and serves as an example of how to
 // to use enums with values.
 //

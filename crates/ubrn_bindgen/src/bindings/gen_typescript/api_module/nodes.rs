@@ -75,6 +75,19 @@ pub(crate) struct TsVariant {
     pub has_field_defaults: bool,
 }
 
+impl TsVariant {
+    /// A positional `Option<T>` field without a default may be declared `vN?:`
+    /// only when no required parameter follows it.
+    pub fn is_omittable_positional(&self, index: &usize) -> bool {
+        let is_required = |f: &TsField| !f.is_optional && f.default_value.is_none();
+        self.fields.get(*index).is_some_and(|f| {
+            f.is_optional
+                && f.default_value.is_none()
+                && !self.fields[*index..].iter().any(is_required)
+        })
+    }
+}
+
 pub(crate) struct TsEnum {
     pub ts_name: String,
     pub ffi_converter_name: String,
