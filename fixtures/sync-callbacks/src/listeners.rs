@@ -42,3 +42,13 @@ impl EventSource {
 fn call_delete(listener: Arc<dyn KeywordListener>, value: String) -> String {
     listener.delete(value)
 }
+
+#[derive(uniffi::Record)]
+pub struct KeywordListenerHolder {
+    listener: Arc<dyn KeywordListener>,
+}
+
+#[uniffi::export]
+fn call_delete_in_record(holder: KeywordListenerHolder, value: String) -> String {
+    holder.listener.delete(value)
+}

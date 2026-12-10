@@ -8,6 +8,7 @@ import {
   type UniffiObjectFactory,
 } from "../src/objects";
 import { type UniffiHandle, UniffiHandleMap } from "../src/handle-map";
+import { Cursor } from "../src/cursor";
 import { test } from "../testing/asserts";
 
 // Rust-backed objects cross the FFI as Arc pointers, which are always even.
@@ -52,6 +53,19 @@ test("a foreign object round-trips through its own handle map", (t) => {
   const handle = converter.lower(obj, noAlloc);
   t.assertTrue(handle % BigInt(2) === BigInt(1), "foreign handles are odd");
   t.assertTrue(converter.lift(handle) === obj, "same object back");
+  t.assertEqual(created.length, 0, "the pointer path was never taken");
+});
+
+test("a foreign object written into a buffer round-trips through the map", (t) => {
+  const created: UniffiHandle[] = [];
+  const converter = new FfiConverterObjectWithCallbacks<Obj>(
+    fakeFactory(created),
+  );
+  const obj = new Foreign();
+  const buf = new ArrayBuffer(converter.allocationSize(obj));
+  converter.writeIntoCursor(obj, new Cursor(buf, 0, buf.byteLength));
+  const read = converter.readFromCursor(new Cursor(buf, 0, buf.byteLength));
+  t.assertTrue(read === obj, "same object back");
   t.assertEqual(created.length, 0, "the pointer path was never taken");
 });
 
