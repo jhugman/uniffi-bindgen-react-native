@@ -283,6 +283,41 @@ import {
       t.end();
     },
   );
+
+  await asyncTest(
+    "Tuple variant with Option fields roundtrips undefined",
+    async (t) => {
+      // Omitting trailing optional args type-checks only while they stay `?:`.
+      const value = OptionalFields.Tuple.new();
+      t.assertEqual(value, new OptionalFields.Tuple(undefined, undefined));
+      t.assertTrue(OptionalFields.Tuple.new("hello").inner[1] === undefined);
+      const out = await identityOptionalFields(value);
+      if (OptionalFields.Tuple.instanceOf(out)) {
+        t.assertTrue(out.inner[0] === undefined);
+        t.assertTrue(out.inner[1] === undefined);
+      } else {
+        t.fail("expected Tuple");
+      }
+      t.end();
+    },
+  );
+
+  await asyncTest(
+    "Tuple variant with Option fields roundtrips populated values",
+    async (t) => {
+      const record = AnimalRecord.create({ value: 7 });
+      const value = OptionalFields.Tuple.new("hello", record);
+      t.assertEqual(value, new OptionalFields.Tuple("hello", record));
+      const out = await identityOptionalFields(value);
+      if (OptionalFields.Tuple.instanceOf(out)) {
+        t.assertEqual(out.inner[0], "hello");
+        t.assertEqual(out.inner[1]?.value, 7);
+      } else {
+        t.fail("expected Tuple");
+      }
+      t.end();
+    },
+  );
 })();
 
 // An example of how to use enums with values; nothing calls it.

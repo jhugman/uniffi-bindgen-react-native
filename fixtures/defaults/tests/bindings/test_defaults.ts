@@ -129,7 +129,7 @@ test("enum variant tuple field default: Option<T>=None", (t: Asserts) => {
   t.assertEqual(value, TestCase.Four.new(undefined));
   const out = echoTestCase(value);
   t.assertInstanceOf(out, TestCase.Four.instanceOf);
-  t.assertEqual(undefined, out.inner[0]);
+  t.assertTrue(out.inner[0] === undefined);
 
   const populated = echoTestCase(TestCase.Four.new("hello"));
   t.assertInstanceOf(populated, TestCase.Four.instanceOf);

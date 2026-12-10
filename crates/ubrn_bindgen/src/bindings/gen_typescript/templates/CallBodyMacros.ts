@@ -382,7 +382,7 @@ console.debug(`-- {{ prefix }}{{ middle }}{{ suffix }}`);
 {{ field.name }}{% if field.is_optional %}?{% endif %}: {{ field.ts_type }}
 {%- endmacro %}
 
-{#- Positional fields need the optional union stripped by build_field for named-field `?:`. -#}
+{#- Positional fields can't rely on `?:` (only trailing parameters may be optional), so re-append the `| undefined` that build_field strips from Optional types. -#}
 {%- macro nameless_field_type(field) -%}
 {{ field.ts_type }}{% if field.is_optional %} | undefined{% endif %}
 {%- endmacro %}
@@ -409,7 +409,7 @@ Readonly<{%- if !variant.has_nameless_fields %}{
 {%- if !variant.has_nameless_fields %}
 inner: { {%- for field in variant.fields %}{% call field_decl(field) %}{%- if !loop.last %}; {% endif %}{%- endfor %} }
 {%- else %}
-{%- for field in variant.fields %}v{{ loop.index0 }}: {% call nameless_field_type(field) %}{%- if let Some(dv) = field.default_value %} = {{ dv }}{%- endif %}{%- if !loop.last %}, {% endif %}{%- endfor %}
+{%- for field in variant.fields %}v{{ loop.index0 }}{% if variant.is_omittable_positional(loop.index0) %}?{% endif %}: {% call nameless_field_type(field) %}{%- if let Some(dv) = field.default_value %} = {{ dv }}{%- endif %}{%- if !loop.last %}, {% endif %}{%- endfor %}
 {%- endif %}
 {%- endmacro %}
 
