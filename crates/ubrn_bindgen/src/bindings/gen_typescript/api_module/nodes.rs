@@ -189,6 +189,7 @@ pub(crate) struct TsArg {
     pub ts_type: String,
     pub ffi_converter: String,
     pub default_value: Option<String>,
+    pub optional_in_protocol: bool,
 }
 
 #[derive(Clone)]
