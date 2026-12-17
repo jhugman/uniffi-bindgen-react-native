@@ -58,10 +58,10 @@ console.debug(`-- {{ ffi_name }}`);
     {%- endif %}
 {%- endmacro %}
 
-{#- Argument list for protocol/interface declarations (no default values). -#}
+{#- Interface declarations use ? instead of default initializers. -#}
 {%- macro arg_list_protocol(callable) %}
     {%- for arg in callable.arguments -%}
-        {{ arg.name }}: {{ arg.ts_type -}}
+        {{ arg.name }}{% if arg.optional_in_protocol %}?{% endif %}: {{ arg.ts_type -}}
         {%- if !loop.last %}, {% endif -%}
     {%- endfor %}
     {%- if callable.is_ffi_async() %}

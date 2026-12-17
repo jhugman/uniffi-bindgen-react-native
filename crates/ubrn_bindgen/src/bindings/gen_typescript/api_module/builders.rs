@@ -423,6 +423,7 @@ pub(super) fn build_arg(config: &Config, arg: &general::Argument) -> TsArg {
             .default
             .as_ref()
             .map(|default| render_default_value(config, default)),
+        optional_in_protocol: false,
     }
 }
 
@@ -655,7 +656,20 @@ pub(super) fn build_object(
     let methods: Vec<TsMethod> = interface
         .methods
         .iter()
-        .map(|m| build_method_callable(config, m, &ffi_clone, flavor, force_async))
+        .map(|m| {
+            let mut method = build_method_callable(config, m, &ffi_clone, flavor, force_async);
+            // Only generated implementations supply defaults. JS callbacks may not.
+            if !has_callback_interface {
+                // TypeScript forbids a required parameter after an optional one.
+                for arg in method.arguments.iter_mut().rev() {
+                    if arg.default_value.is_none() {
+                        break;
+                    }
+                    arg.optional_in_protocol = true;
+                }
+            }
+            method
+        })
         .collect();
 
     let uniffi_traits = build_uniffi_traits(

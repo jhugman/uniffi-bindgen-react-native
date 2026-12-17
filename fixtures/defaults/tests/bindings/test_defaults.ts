@@ -11,6 +11,7 @@ import theModule, {
   Color,
   Formatter,
   Greeter,
+  type GreeterLike,
   Settings,
   TestCase,
   echoBareArg,
@@ -82,6 +83,12 @@ test("method arg default", (t) => {
   const g = new Greeter("hello");
   t.assertEqual("hello world", g.greet());
   t.assertEqual("hello there", g.greet("there"));
+});
+
+test("method arg default through the generated interface", (t) => {
+  const g: GreeterLike = new Greeter();
+  t.assertEqual("hi world", g.greet());
+  t.assertEqual("hi there", g.greet("there"));
 });
 
 test("record field defaults: only required field provided", (t) => {
