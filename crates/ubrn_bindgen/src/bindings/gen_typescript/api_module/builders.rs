@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use uniffi_bindgen::pipeline::general;
 
-use crate::bindings::gen_typescript::Config;
+use crate::bindings::gen_typescript::{bless_pointer_object_name, Config};
 use crate::switches::AbiFlavor;
 
 use super::docstring::{format_docstring, format_docstring_indented};
@@ -629,7 +629,7 @@ pub(super) fn build_object(
         flavor,
         &format!(
             "uniffi_internal_fn_method_{}_ffi__bless_pointer",
-            interface.name.to_ascii_lowercase()
+            bless_pointer_object_name(interface)
         ),
     );
 
