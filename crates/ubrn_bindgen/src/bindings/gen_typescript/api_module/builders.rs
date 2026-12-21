@@ -597,6 +597,7 @@ pub(super) fn build_uniffi_traits_value(
 
 pub(super) fn build_object(
     config: &Config,
+    crate_name: &str,
     interface: &general::Interface,
     flavor: &AbiFlavor,
     ffi_fn_types: &HashMap<String, &general::FfiFunctionType>,
@@ -629,7 +630,7 @@ pub(super) fn build_object(
         flavor,
         &format!(
             "uniffi_internal_fn_method_{}_ffi__bless_pointer",
-            bless_pointer_object_name(interface)
+            bless_pointer_object_name(crate_name, interface)
         ),
     );
 

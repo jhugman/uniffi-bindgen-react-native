@@ -9,7 +9,12 @@
 //   cargo test -p uniffi-fixture-rename -- jsi2::
 
 import { test } from "@/asserts";
-import { RenamedCounter, makeCounter } from "@/generated/uniffi_fixture_rename";
+import {
+  CounterFnFreeHandle,
+  RenamedCounter,
+  makeCounter,
+  makeCounterFnFreeHandle,
+} from "@/generated/uniffi_fixture_rename";
 
 test("A renamed object can be constructed", (t) => {
   const counter = new RenamedCounter(1);
@@ -28,4 +33,9 @@ test("A method can return a renamed object", (t) => {
   copy.increment();
   t.assertEqual(copy.count(), 8);
   t.assertEqual(counter.count(), 7);
+});
+
+test("An object whose name contains _fn_free_ can be constructed and returned", (t) => {
+  t.assertEqual(new CounterFnFreeHandle(3).count(), 3);
+  t.assertEqual(makeCounterFnFreeHandle(4).count(), 4);
 });

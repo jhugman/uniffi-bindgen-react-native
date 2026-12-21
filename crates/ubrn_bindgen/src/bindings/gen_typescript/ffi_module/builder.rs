@@ -77,6 +77,7 @@ impl TsFfiModule {
         for type_def in &namespace.type_definitions {
             if let general::TypeDefinition::Interface(interface) = type_def {
                 functions.push(Self::synthetic_bless_pointer(&bless_pointer_object_name(
+                    &namespace.crate_name,
                     interface,
                 )));
             }

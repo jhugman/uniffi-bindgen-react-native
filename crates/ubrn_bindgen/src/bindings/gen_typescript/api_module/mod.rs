@@ -441,6 +441,7 @@ impl TsApiModule {
                 general::TypeDefinition::Interface(i) => {
                     defs.push(TsTypeDefinition::Object(Box::new(build_object(
                         config,
+                        &namespace.crate_name,
                         i,
                         flavor,
                         &ffi_fn_types,
