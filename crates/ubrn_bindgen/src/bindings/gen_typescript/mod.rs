@@ -16,7 +16,10 @@ use askama::Template;
 use self::api_module::{TsTypeDefinition, TsUniffiTrait};
 use self::ffi_module::FfiDefinitionDecl;
 use self::ffi_module_player::{LibResolution, PlayerHostSource};
-pub(crate) use self::{config::TsConfig as Config, util::format_directory};
+pub(crate) use self::{
+    config::TsConfig as Config,
+    util::{bless_pointer_object_name, format_directory},
+};
 use super::metadata::ModuleMetadata;
 use crate::switches::AbiFlavor;
 

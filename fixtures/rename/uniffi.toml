@@ -1,0 +1,6 @@
+[bindings.typescript]
+strictTypeChecking = true
+
+# The pipeline reads renames from the `react-native` table.
+[bindings.react-native.rename]
+Counter = "RenamedCounter"

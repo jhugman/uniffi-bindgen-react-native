@@ -9,6 +9,7 @@ use uniffi_bindgen::pipeline::general;
 
 use super::nodes::*;
 use super::type_mapping::{ffi_type_to_ts, ffi_type_to_ts_native};
+use crate::bindings::gen_typescript::bless_pointer_object_name;
 use crate::switches::AbiFlavor;
 
 /// Check whether a namespace has async functions.
@@ -75,7 +76,10 @@ impl TsFfiModule {
 
         for type_def in &namespace.type_definitions {
             if let general::TypeDefinition::Interface(interface) = type_def {
-                functions.push(Self::synthetic_bless_pointer(&interface.name));
+                functions.push(Self::synthetic_bless_pointer(&bless_pointer_object_name(
+                    &namespace.crate_name,
+                    interface,
+                )));
             }
         }
 
@@ -207,10 +211,7 @@ impl TsFfiModule {
 
     fn synthetic_bless_pointer(object_name: &str) -> FfiFunctionDecl {
         FfiFunctionDecl {
-            name: format!(
-                "ubrn_uniffi_internal_fn_method_{}_ffi__bless_pointer",
-                object_name.to_ascii_lowercase()
-            ),
+            name: format!("ubrn_uniffi_internal_fn_method_{object_name}_ffi__bless_pointer"),
             arguments: vec![
                 FfiArgDecl {
                     name: "pointer".into(),
